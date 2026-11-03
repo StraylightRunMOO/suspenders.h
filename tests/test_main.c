@@ -1930,6 +1930,68 @@ static int test_mw_shutdown_busy(void) {
     return 0;
 }
 
+/* request_stop must unblock the thread inside suspenders_run while a
+ * non-daemon coroutine is still parked, and shutdown must reap that
+ * coroutine so the next init/run cycle still works. */
+static _Atomic int stop_entered = 0;
+
+static void stop_park_forever(void *arg) {
+    (void)arg;
+    atomic_store(&stop_entered, 1);
+    for (;;) suspenders_suspend();
+}
+
+static void *stop_requester(void *arg) {
+    (void)arg;
+    while (atomic_load(&stop_entered) == 0) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    /* Flag is set just before suspend. Let the worker reach the backend
+     * wait so this is a real wake, not a flag seen at the top of the loop. */
+    struct timespec ts = { 0, 20 * 1000000L };
+    nanosleep(&ts, NULL);
+    suspenders_request_stop();
+    return NULL;
+}
+
+static int stop_once(unsigned workers) {
+    stop_entered = 0;
+    if (suspenders_init(workers, 64) != SUSPENDERS_OK) return 1;
+    if (!suspenders_go(stop_park_forever, NULL)) {
+        suspenders_shutdown();
+        return 1;
+    }
+    pthread_t t;
+    if (pthread_create(&t, NULL, stop_requester, NULL) != 0) {
+        suspenders_shutdown();
+        return 1;
+    }
+    suspenders_run();
+    if (pthread_join(t, NULL) != 0) {
+        suspenders_shutdown();
+        return 1;
+    }
+    suspenders_shutdown();
+
+    test_counter = 0;
+    if (suspenders_init(1, 64) != SUSPENDERS_OK) return 1;
+    suspenders_spawn(test_basic_cr, (void*)&test_counter, SUSPENDERS_QOS_NORMAL);
+    suspenders_run();
+    suspenders_shutdown();
+    return test_counter == 2 ? 0 : 1;
+}
+
+static int test_request_stop_reaps(void) {
+    /* One worker: only a kick of worker 0 can unblock run. */
+    if (stop_once(1)) return 1;
+    if (stop_once(2)) return 1;
+    return 0;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Test 42: suspenders_spawn from a foreign (non-scheduler) thread            */
 /* -------------------------------------------------------------------------- */
@@ -2415,6 +2477,7 @@ static const st_test_t st_tests[] = {
     ST_TEST(test_mw_mutex),
     ST_TEST(test_mw_select),
     ST_TEST(test_mw_shutdown_busy),
+    ST_TEST(test_request_stop_reaps),
     ST_TEST(test_foreign_thread_spawn),
     ST_TEST(test_queue_serial_order),
     ST_TEST(test_queue_concurrent),

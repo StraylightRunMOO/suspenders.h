@@ -7,8 +7,8 @@
  * ============================================================================ */
 #define SUSPENDERS_VERSION_MAJOR 1
 #define SUSPENDERS_VERSION_MINOR 2
-#define SUSPENDERS_VERSION_PATCH 0
-#define SUSPENDERS_VERSION "1.2.0"
+#define SUSPENDERS_VERSION_PATCH 1
+#define SUSPENDERS_VERSION "1.2.1"
 #define SUSPENDERS_VERSION_NUMBER \
     (SUSPENDERS_VERSION_MAJOR * 10000 + SUSPENDERS_VERSION_MINOR * 100 + SUSPENDERS_VERSION_PATCH)
 
@@ -610,13 +610,20 @@ const char *suspenders_strerror(int err);
  * the thread that calls suspenders_run becomes worker 0 and the remaining
  * workers run on their own threads. queue_hint sizes the io_uring SQ (0 =>
  * 256). run returns once every coroutine has finished and no queue work or
- * timer is pending; it may be called again after spawning more work.
+ * timer is pending, or once suspenders_request_stop has been called. It
+ * may be called again after spawning more work, unless stop was requested:
+ * then shut down before the next init.
+ * request_stop is safe from any thread. It asks every worker, including
+ * the thread blocked in run, to leave the loop while coroutines are still
+ * parked. The init thread then calls shutdown.
  * shutdown stops and joins the helpers, reclaims still-parked coroutines
- * and queues, and resets the runtime for a clean re-init — call it from
+ * and queues, and resets the runtime for a clean re-init. Call it from
  * the same thread that called init, after run has returned (or without
- * run, to abandon work). Returns SUSPENDERS_OK or an error (never aborts). */
+ * run, to abandon work). Cleanup handlers of coroutines still parked at
+ * shutdown do not run. init returns SUSPENDERS_OK or an error (never aborts). */
 int  suspenders_init(unsigned num_workers, unsigned queue_hint);
 void suspenders_run(void);
+void suspenders_request_stop(void);
 void suspenders_shutdown(void);
 
 /* Coroutine lifecycle. spawn creates a coroutine (any thread; foreign
@@ -938,6 +945,11 @@ static suspenders_worker_t *s_workers = NULL;
 static unsigned s_num_workers = 0;
 static unsigned s_queue_hint = 256;
 static suspenders_atomic_int s_stop = 0;
+#ifndef SUSPENDERS_PLATFORM_WINDOWS
+/* Threads inside suspenders_request_stop that may still write a wake fd.
+ * shutdown waits for this to hit zero before it closes those fds. */
+static suspenders_atomic_int s_kickers = 0;
+#endif
 static SUSPENDERS_TLS suspenders_worker_t *s_worker = NULL;  /* this thread's worker */
 
 /* Global injector: freshly spawned coroutines land here and are taken by
@@ -1002,6 +1014,24 @@ static void s_worker_signal(suspenders_worker_t *w) {
 #endif
         (void)r;
     }
+#else
+    (void)w;
+#endif
+}
+
+/* Unconditional kick. s_worker_signal writes only when parked is already 1,
+ * so it cannot pull the thread inside suspenders_run out of its wait. */
+static void s_worker_kick(suspenders_worker_t *w) {
+#ifndef SUSPENDERS_PLATFORM_WINDOWS
+    if (!w || w->wake_wr < 0) return;
+#if SUSPENDERS_PLATFORM_LINUX
+    uint64_t one = 1;
+    ssize_t r = write(w->wake_wr, &one, sizeof(one));
+#else
+    char one = 1;
+    ssize_t r = write(w->wake_wr, &one, 1);
+#endif
+    (void)r;
 #else
     (void)w;
 #endif
@@ -3271,7 +3301,12 @@ static int s_poll_wait(suspenders_backend_t *be, int timeout_ms) {
 #ifdef SUSPENDERS_PLATFORM_WINDOWS
         Sleep(timeout_ms);
 #else
-        usleep(timeout_ms * 1000);
+        /* nanosleep is POSIX.1-2001. usleep is hidden once a consumer
+         * defines _POSIX_C_SOURCE without the BSD/default feature set. */
+        struct timespec ts;
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
 #endif
         return 0;
     }
@@ -5280,24 +5315,44 @@ void suspenders_run(void) {
     suspenders_main_cr->state = SUSPENDERS_STATE_READY;
 }
 
+void suspenders_request_stop(void) {
+#ifndef SUSPENDERS_PLATFORM_WINDOWS
+    /* Hold s_kickers across the wake-fd writes. shutdown stores
+     * s_runtime_up = 0 and then waits for s_kickers == 0 before it closes
+     * those fds, so a stop that races the run thread's shutdown either
+     * finishes its writes first or sees the runtime already down. */
+    suspenders_atomic_fetch_add(s_kickers, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+    if (!suspenders_atomic_load(s_runtime_up, SUSPENDERS_MEMORY_ORDER_SEQ_CST)) {
+        suspenders_atomic_fetch_sub(s_kickers, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+        return;
+    }
+    suspenders_atomic_store(s_stop, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+    if (s_workers) {
+        unsigned n = s_num_workers;
+        for (unsigned i = 0; i < n; i++) s_worker_kick(&s_workers[i]);
+    }
+    suspenders_atomic_fetch_sub(s_kickers, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+#else
+    if (!suspenders_atomic_load(s_runtime_up, SUSPENDERS_MEMORY_ORDER_SEQ_CST)) return;
+    /* No wake fd: the loop notices s_stop on its next check. */
+    suspenders_atomic_store(s_stop, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+#endif
+}
+
 void suspenders_shutdown(void) {
     if (!suspenders_initialized) return;
 
     /* Publish "runtime down" before tearing anything: foreign-thread spawn
-     * and queue_create consult s_runtime_up, not this thread's TLS flag. */
-    suspenders_atomic_store(s_runtime_up, 0, SUSPENDERS_MEMORY_ORDER_RELEASE);
+     * and queue_create consult s_runtime_up, not this thread's TLS flag.
+     * seq_cst pairs with suspenders_request_stop's check so that function
+     * cannot write a wake fd after this thread has dropped s_kickers. */
+    suspenders_atomic_store(s_runtime_up, 0, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
     suspenders_atomic_store(s_stop, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
 #ifndef SUSPENDERS_PLATFORM_WINDOWS
     for (unsigned i = 1; i < s_num_workers; i++) {
-        /* Unconditional kick (skip the parked-flag fast path). */
-#if SUSPENDERS_PLATFORM_LINUX
-        uint64_t one = 1;
-        ssize_t r = write(s_workers[i].wake_wr, &one, sizeof(one));
-#else
-        char one = 1;
-        ssize_t r = write(s_workers[i].wake_wr, &one, 1);
-#endif
-        (void)r;
+        /* Unconditional kick (skip the parked-flag fast path). The caller
+         * is worker 0 and is already out of the loop. */
+        s_worker_kick(&s_workers[i]);
     }
     for (unsigned i = 1; i < s_num_workers; i++) {
         pthread_join(s_workers[i].thread, NULL);
@@ -5338,6 +5393,17 @@ void suspenders_shutdown(void) {
                                  suspenders_timer_heap.cap * sizeof(suspenders_timer_t*));
         memset(&suspenders_timer_heap, 0, sizeof(suspenders_timer_heap));
     }
+#ifndef SUSPENDERS_PLATFORM_WINDOWS
+    /* request_stop may still be writing wake fds. It will not start a new
+     * write once it observes s_runtime_up == 0. */
+    while (suspenders_atomic_load(s_kickers, SUSPENDERS_MEMORY_ORDER_SEQ_CST) != 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+#endif
     if (s_workers) {
         for (unsigned i = 0; i < s_num_workers; i++) s_wake_fd_destroy(&s_workers[i]);
         #ifdef SUSPENDERS_PLATFORM_WINDOWS

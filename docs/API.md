@@ -1,6 +1,6 @@
 # Suspenders C API
 
-Reference for `suspenders.h`, version 1.2.0. The C++ wrappers are in
+Reference for `suspenders.h`, version 1.2.1. The C++ wrappers are in
 [API_CPP.md](API_CPP.md). They call this. When the two disagree, this is
 the one the machine runs.
 
@@ -142,7 +142,7 @@ is a brisk way to end a process.
 
 ## Runtime
 
-Three calls. The rest of the API is what you do while they are in effect.
+Four calls. The rest of the API is what you do while they are in effect.
 
 ### suspenders_init()
 
@@ -168,8 +168,22 @@ void suspenders_run(void);
 ```
 
 Enter the loop. Returns when every coroutine has finished and no queue
-task or timer is still pending. Spawn more and call it again. The runtime
-stays up until `shutdown`.
+task or timer is still pending, or when `suspenders_request_stop` has
+been called. Spawn more and call it again. The runtime stays up until
+`shutdown`.
+
+### suspenders_request_stop()
+
+```c
+void suspenders_request_stop(void);
+```
+
+Ask `run` to return even if coroutines are still parked. Safe from any
+thread, including the thread blocked in `run`. The thread that called
+`init` then calls `shutdown`, which reclaims those coroutines. Their
+cleanup handlers do not run. `shutdown` from the init thread after `run`
+has returned will not race this call: a stop still writing a wake fd
+finishes before the fds are closed.
 
 ### suspenders_shutdown()
 

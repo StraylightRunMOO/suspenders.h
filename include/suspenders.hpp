@@ -85,6 +85,12 @@ public:
     void run() {
         suspenders_run();
     }
+
+    /* Unblock run() while coroutines are still parked. ~Context() then
+     * reclaims them; their cleanup handlers do not run. */
+    void request_stop() {
+        suspenders_request_stop();
+    }
 };
 
 // ============================================================================

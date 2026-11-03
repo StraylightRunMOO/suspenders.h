@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libsuspenders VERSION 1.2.0 LANGUAGES C CXX)
+project(libsuspenders VERSION 1.2.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,7 +12,7 @@ option(SUSPENDERS_WERROR "Treat warnings as errors" ON)
 set(SUSPENDERS_SANITIZE "off" CACHE STRING
     "Sanitizer: off, address, undefined, address,undefined, or thread")
 set(SUSPENDERS_MEMENTO_SOURCE "" CACHE PATH
-    "Optional local Memento source tree (uses include/memento.h). Empty = FetchContent v3.0.0.")
+    "Optional local Memento source tree (uses include/memento.h). Empty = FetchContent v3.0.3.")
 
 # Compiler flags
 if(MSVC)
@@ -20,7 +20,7 @@ if(MSVC)
 else()
     add_compile_options(-Wall -Wextra -pedantic -O2)
     # Strict -std=c11 hides POSIX/GNU declarations in glibc; the library needs
-    # sockets, clock_gettime, usleep, pthreads, io_uring.
+    # sockets, clock_gettime, nanosleep, pthreads, io_uring.
     add_compile_definitions(_GNU_SOURCE)
     if(SUSPENDERS_WERROR)
         add_compile_options(-Werror)
@@ -34,7 +34,9 @@ if(NOT SUSPENDERS_SANITIZE STREQUAL "off")
 endif()
 
 # ---------------------------------------------------------------------------
-# Memento (header-only) — FetchContent v3.0.0, or local tree override.
+# Memento (header-only) — FetchContent v3.0.3, or local tree override.
+# v3.0.3 clears the per-CPU heap slots in memento_shutdown. v3.0.0 left
+# them dangling, so a later heap adopt was a use-after-free.
 # Use Populate (not MakeAvailable) so we only take the header; memento's own
 # CMake tests/examples stay out of this project's ctest graph, and we avoid
 # its BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include path (wrong when nested).
@@ -51,14 +53,14 @@ else()
     FetchContent_Declare(
         memento
         GIT_REPOSITORY https://github.com/StraylightRunMOO/memento.git
-        GIT_TAG        v3.0.0
+        GIT_TAG        v3.0.3
         GIT_SHALLOW    TRUE
     )
     FetchContent_GetProperties(memento)
     if(NOT memento_POPULATED)
         FetchContent_Populate(memento)
     endif()
-    message(STATUS "Memento: FetchContent v3.0.0 -> ${memento_SOURCE_DIR}")
+    message(STATUS "Memento: FetchContent v3.0.3 -> ${memento_SOURCE_DIR}")
 endif()
 set(MEMENTO_INCLUDE_DIR "${memento_SOURCE_DIR}/include")
 

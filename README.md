@@ -5,7 +5,7 @@ its own stack. When that function waits, the stack stays put and the OS
 thread runs something else. One header contains the switch, the scheduler,
 channels, locks, task queues, and byte-stream I/O.
 
-Version 1.2.0. MIT, see `LICENSE`.
+Version 1.2.1. MIT, see `LICENSE`.
 
 ## What
 
@@ -79,10 +79,12 @@ on a throttled clock.
 
 **What.** `suspenders_init(n, hint)` creates `n` worker threads. `0` means
 one. `suspenders_run` turns the caller into worker 0 and returns when no
-coroutine is left alive. You may spawn more work and call `run` again.
+coroutine is left alive, or when another thread calls
+`suspenders_request_stop`. You may spawn more work and call `run` again.
 `suspenders_shutdown` tears the runtime down, including Memento, so the
 cycle can repeat. Call it on the thread that called `init`, after `run`
-has returned.
+has returned. A stop leaves parked coroutines for that shutdown to reap.
+Their cleanup handlers do not run.
 
 **How.** Each worker has four ready lists (`REALTIME`, `HIGH`, `NORMAL`,
 `LOW`), a timer heap, and an I/O backend. A new coroutine enters a global
@@ -311,14 +313,15 @@ int main(void) {
 
 Nothing runs until `suspenders_run`. A blocking call outside a coroutine
 returns `SUSPENDERS_PERM`. From a foreign thread the legal entries are
-`suspenders_spawn`, `suspenders_go`, `suspenders_resume`, and
-`suspenders_cancel`. A foreign spawn sits in the injector until some worker
-picks it up, and then it is pinned there. `init`, `run`, and `shutdown`
-stay on one thread.
+`suspenders_spawn`, `suspenders_go`, `suspenders_resume`,
+`suspenders_cancel`, and `suspenders_request_stop`. A foreign spawn sits
+in the injector until some worker picks it up, and then it is pinned
+there. `init`, `run`, and `shutdown` stay on one thread.
 
 ```c
 int  suspenders_init(unsigned num_workers, unsigned queue_hint);
 void suspenders_run(void);
+void suspenders_request_stop(void);  /* any thread; run then returns */
 void suspenders_shutdown(void);
 
 suspenders_cr_t *suspenders_spawn(void (*fn)(void *), void *arg, suspenders_qos_t qos);
