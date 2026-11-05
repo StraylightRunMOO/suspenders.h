@@ -1,6 +1,6 @@
 # Suspenders C API
 
-Reference for `suspenders.h`, version 1.2.1. The C++ wrappers are in
+Reference for `suspenders.h`, version 1.2.2. The C++ wrappers are in
 [API_CPP.md](API_CPP.md). They call this. When the two disagree, this is
 the one the machine runs.
 
@@ -170,7 +170,22 @@ void suspenders_run(void);
 Enter the loop. Returns when every coroutine has finished and no queue
 task or timer is still pending, or when `suspenders_request_stop` has
 been called. Spawn more and call it again. The runtime stays up until
-`shutdown`.
+`shutdown`. Equivalent to looping `suspenders_pump(-1)` until it returns
+0, with the main coroutine left running for the whole call.
+
+### suspenders_pump()
+
+```c
+int suspenders_pump(int timeout_ms);
+```
+
+One scheduler slice on the init/run thread. Drain the inbox, run at most
+one ready coroutine, and if idle either return immediately (`timeout_ms
+== 0`), wait up to `timeout_ms` milliseconds (`timeout_ms > 0`, capped by
+the next timer), or wait until a timer or wake (`timeout_ms < 0`). Returns
+1 if work, parked coroutines, or timers remain, 0 if the runtime is
+drained or stop was requested. A browser host calls `pump(0)` from
+`requestAnimationFrame` or `setTimeout`.
 
 ### suspenders_request_stop()
 

@@ -86,6 +86,12 @@ public:
         suspenders_run();
     }
 
+    /* One scheduler slice. timeout_ms: 0 never parks, >0 caps the idle
+     * wait, <0 waits like run(). Returns 1 if work remains. */
+    int pump(int timeout_ms = 0) {
+        return suspenders_pump(timeout_ms);
+    }
+
     /* Unblock run() while coroutines are still parked. ~Context() then
      * reclaims them; their cleanup handlers do not run. */
     void request_stop() {

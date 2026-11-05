@@ -5,7 +5,7 @@ its own stack. When that function waits, the stack stays put and the OS
 thread runs something else. One header contains the switch, the scheduler,
 channels, locks, task queues, and byte-stream I/O.
 
-Version 1.2.1. MIT, see `LICENSE`.
+Version 1.2.2. MIT, see `LICENSE`.
 
 ## What
 
@@ -18,6 +18,8 @@ Version 1.2.1. MIT, see `LICENSE`.
 | Queues | Submit a function to run later, at a priority, alone or beside other tasks. |
 | Hoses | `read` and `write` on `tcp://`, `udp://`, `quic://`, `unix://`, `tty://`. The call site looks blocking. The worker does not block. |
 | C++17 (`suspenders.hpp`) | RAII handles and lambdas over the same calls. |
+| `suspenders_pump` | One scheduler slice. `pump(0)` never parks; a browser host calls it from `requestAnimationFrame`. |
+| Wasm/Emscripten | Init/pump/shutdown on the JS thread. Stackful `spawn` returns `SUSPENDERS_PERM` (no C call stack to swap). |
 
 Errors are return codes (`SUSPENDERS_OK`, `TIMEDOUT`, `CANCELED`, `CLOSED`,
 `EMPTY`, `FULL`, …) plus a thread-local `suspenders_errno`. The library does

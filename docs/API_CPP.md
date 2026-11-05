@@ -1,6 +1,6 @@
 # Suspenders C++ API
 
-Reference for `suspenders.hpp`, version 1.2.1. The C calls are in
+Reference for `suspenders.hpp`, version 1.2.2. The C calls are in
 [API.md](API.md). This header wraps them. Every type has `native()` for
 the moment you need the C object back. That moment arrives. It is not a
 failure of character.
@@ -72,6 +72,7 @@ public:
     explicit Context(unsigned num_workers = 0, unsigned queue_hint = 256);
     ~Context();   // suspenders_shutdown()
     void run();   // suspenders_run()
+    int  pump(int timeout_ms = 0);  // suspenders_pump(); 0 = never park
     void request_stop();  // suspenders_request_stop(); any thread
 };
 ```

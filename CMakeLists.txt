@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libsuspenders VERSION 1.2.1 LANGUAGES C CXX)
+project(libsuspenders VERSION 1.2.2 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,7 +12,7 @@ option(SUSPENDERS_WERROR "Treat warnings as errors" ON)
 set(SUSPENDERS_SANITIZE "off" CACHE STRING
     "Sanitizer: off, address, undefined, address,undefined, or thread")
 set(SUSPENDERS_MEMENTO_SOURCE "" CACHE PATH
-    "Optional local Memento source tree (uses include/memento.h). Empty = FetchContent v3.0.3.")
+    "Optional local Memento source tree (uses include/memento.h). Empty = FetchContent v3.1.1.")
 
 # Compiler flags
 if(MSVC)
@@ -34,9 +34,9 @@ if(NOT SUSPENDERS_SANITIZE STREQUAL "off")
 endif()
 
 # ---------------------------------------------------------------------------
-# Memento (header-only) — FetchContent v3.0.3, or local tree override.
-# v3.0.3 clears the per-CPU heap slots in memento_shutdown. v3.0.0 left
-# them dangling, so a later heap adopt was a use-after-free.
+# Memento (header-only) — FetchContent v3.1.1, or local tree override.
+# v3.0.3 clears the per-CPU heap slots in memento_shutdown. v3.1.1 adds
+# MEMENTO_PLATFORM_WASM (posix_memalign spans, no mprotect guards).
 # Use Populate (not MakeAvailable) so we only take the header; memento's own
 # CMake tests/examples stay out of this project's ctest graph, and we avoid
 # its BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include path (wrong when nested).
@@ -53,19 +53,21 @@ else()
     FetchContent_Declare(
         memento
         GIT_REPOSITORY https://github.com/StraylightRunMOO/memento.git
-        GIT_TAG        v3.0.3
+        GIT_TAG        v3.1.1
         GIT_SHALLOW    TRUE
     )
     FetchContent_GetProperties(memento)
     if(NOT memento_POPULATED)
         FetchContent_Populate(memento)
     endif()
-    message(STATUS "Memento: FetchContent v3.0.3 -> ${memento_SOURCE_DIR}")
+    message(STATUS "Memento: FetchContent v3.1.1 -> ${memento_SOURCE_DIR}")
 endif()
 set(MEMENTO_INCLUDE_DIR "${memento_SOURCE_DIR}/include")
 
 # Platform-specific setup
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(EMSCRIPTEN)
+    message(STATUS "Platform: Wasm/Emscripten - nop backend, no stackful coroutines")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Find liburing - try pkg-config first, then manual search
     find_package(PkgConfig QUIET)
     if(PKG_CONFIG_FOUND)
@@ -104,13 +106,19 @@ else()
     message(STATUS "Platform: Generic POSIX - using poll backend")
 endif()
 
-find_package(Threads REQUIRED)
-find_library(MATH_LIBRARY m)
-find_package(OpenSSL)
-if(OPENSSL_FOUND)
-    message(STATUS "OpenSSL: ${OPENSSL_VERSION} (QUIC hose)")
+if(EMSCRIPTEN)
+    # Browser: no liburing, no OpenSSL/QUIC, no helper pthreads.
+    set(LIBURING_FOUND FALSE)
+    set(OPENSSL_FOUND FALSE)
 else()
-    message(STATUS "OpenSSL: not found — quic:// transport disabled")
+    find_package(Threads REQUIRED)
+    find_library(MATH_LIBRARY m)
+    find_package(OpenSSL)
+    if(OPENSSL_FOUND)
+        message(STATUS "OpenSSL: ${OPENSSL_VERSION} (QUIC hose)")
+    else()
+        message(STATUS "OpenSSL: not found — quic:// transport disabled")
+    endif()
 endif()
 
 # Common include directories (memento is third-party: SYSTEM quiets its -Wunused
@@ -122,7 +130,11 @@ if(LIBURING_FOUND)
 endif()
 
 # Common link libraries
-set(SUSPENDERS_LINK_LIBS Threads::Threads)
+if(EMSCRIPTEN)
+    set(SUSPENDERS_LINK_LIBS "")
+else()
+    set(SUSPENDERS_LINK_LIBS Threads::Threads)
+endif()
 if(LIBURING_FOUND)
     list(APPEND SUSPENDERS_LINK_LIBS ${LIBURING_LIBRARIES})
 endif()
@@ -152,6 +164,9 @@ add_suspenders_executable(suspenders-demo src/main.c)
 enable_testing()
 add_suspenders_executable(suspenders-tests tests/test_main.c)
 add_test(NAME suspenders_unit_tests COMMAND suspenders-tests)
+
+add_suspenders_executable(suspenders-wasm-smoke tests/test_wasm_smoke.c)
+add_test(NAME suspenders_wasm_smoke COMMAND suspenders-wasm-smoke)
 
 add_suspenders_executable(test-memento tests/test_memento.c)
 add_test(NAME memento_unit_tests COMMAND test-memento)
@@ -233,7 +248,9 @@ message(STATUS "  C Compiler:     ${CMAKE_C_COMPILER}")
 message(STATUS "  Platform:       ${CMAKE_SYSTEM_NAME}")
 message(STATUS "  Sanitizers:     ${SUSPENDERS_SANITIZE}")
 message(STATUS "  Memento:        ${MEMENTO_INCLUDE_DIR}")
-if(LIBURING_FOUND)
+if(EMSCRIPTEN)
+    message(STATUS "  Backend:        nop (Wasm; pump(0), no stackful crs)")
+elseif(LIBURING_FOUND)
     message(STATUS "  Backend:        io_uring (runtime: poll if kernel < 5.19) (${LIBURING_LIBRARIES})")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME MATCHES "BSD")
     message(STATUS "  Backend:        kqueue")

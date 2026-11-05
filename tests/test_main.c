@@ -1993,6 +1993,74 @@ static int test_request_stop_reaps(void) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Test: suspenders_pump — non-blocking slice and idle timeout                */
+/* -------------------------------------------------------------------------- */
+static long pump_elapsed_ms(const struct timespec *t0, const struct timespec *t1) {
+    return (t1->tv_sec - t0->tv_sec) * 1000L +
+           (t1->tv_nsec - t0->tv_nsec) / 1000000L;
+}
+
+static int test_pump_nowait(void) {
+    test_counter = 0;
+    if (suspenders_init(1, 64) != SUSPENDERS_OK) return 1;
+    if (!suspenders_go(test_basic_cr, (void*)&test_counter)) {
+        suspenders_shutdown();
+        return 1;
+    }
+    int steps = 0;
+    while (suspenders_pump(0)) {
+        if (++steps > 64) {
+            suspenders_shutdown();
+            return 1;
+        }
+    }
+    suspenders_shutdown();
+    return (test_counter == 2 && steps >= 2) ? 0 : 1;
+}
+
+static int test_pump_parked_does_not_block(void) {
+    stop_entered = 0;
+    if (suspenders_init(1, 64) != SUSPENDERS_OK) return 1;
+    if (!suspenders_go(stop_park_forever, NULL)) {
+        suspenders_shutdown();
+        return 1;
+    }
+    int r1 = suspenders_pump(0);   /* run until suspend */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r2 = suspenders_pump(0);   /* idle, parked non-daemon cr */
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = pump_elapsed_ms(&t0, &t1);
+    suspenders_request_stop();
+    (void)suspenders_pump(0);
+    suspenders_shutdown();
+    if (r1 != 1) return 1;
+    if (r2 != 1) return 1;
+    if (ms > 50) return 1;
+    return 0;
+}
+
+static int test_pump_timeout(void) {
+    stop_entered = 0;
+    if (suspenders_init(1, 64) != SUSPENDERS_OK) return 1;
+    if (!suspenders_go(stop_park_forever, NULL)) {
+        suspenders_shutdown();
+        return 1;
+    }
+    (void)suspenders_pump(0);   /* park the cr */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = suspenders_pump(30);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = pump_elapsed_ms(&t0, &t1);
+    suspenders_request_stop();
+    suspenders_shutdown();
+    if (r != 1) return 1;
+    if (ms < 15 || ms > 500) return 1;
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Test 42: suspenders_spawn from a foreign (non-scheduler) thread            */
 /* -------------------------------------------------------------------------- */
 /* README / API claim spawn is safe from any thread. The ready-queue path
@@ -2478,6 +2546,9 @@ static const st_test_t st_tests[] = {
     ST_TEST(test_mw_select),
     ST_TEST(test_mw_shutdown_busy),
     ST_TEST(test_request_stop_reaps),
+    ST_TEST(test_pump_nowait),
+    ST_TEST(test_pump_parked_does_not_block),
+    ST_TEST(test_pump_timeout),
     ST_TEST(test_foreign_thread_spawn),
     ST_TEST(test_queue_serial_order),
     ST_TEST(test_queue_concurrent),

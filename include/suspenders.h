@@ -7,8 +7,8 @@
  * ============================================================================ */
 #define SUSPENDERS_VERSION_MAJOR 1
 #define SUSPENDERS_VERSION_MINOR 2
-#define SUSPENDERS_VERSION_PATCH 1
-#define SUSPENDERS_VERSION "1.2.1"
+#define SUSPENDERS_VERSION_PATCH 2
+#define SUSPENDERS_VERSION "1.2.2"
 #define SUSPENDERS_VERSION_NUMBER \
     (SUSPENDERS_VERSION_MAJOR * 10000 + SUSPENDERS_VERSION_MINOR * 100 + SUSPENDERS_VERSION_PATCH)
 
@@ -106,7 +106,9 @@ typedef _Atomic uintptr_t          suspenders_atomic_uintptr_t;
 /* ============================================================================
  * Platform Detection
  * ============================================================================ */
-#if defined(__linux__)
+#if defined(__EMSCRIPTEN__) || defined(__wasm__)
+    #define SUSPENDERS_PLATFORM_WASM 1
+#elif defined(__linux__)
     #define SUSPENDERS_PLATFORM_LINUX 1
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
     #define SUSPENDERS_PLATFORM_BSD 1
@@ -147,6 +149,11 @@ typedef _Atomic uintptr_t          suspenders_atomic_uintptr_t;
     #define SUSPENDERS_HAS_KQUEUE  0
     #define SUSPENDERS_HAS_POLL    0
     #define SUSPENDERS_HAS_WSAPOLL 1
+#elif defined(SUSPENDERS_PLATFORM_WASM)
+    #define SUSPENDERS_HAS_IOURING 0
+    #define SUSPENDERS_HAS_KQUEUE  0
+    #define SUSPENDERS_HAS_POLL    0
+    #define SUSPENDERS_HAS_WSAPOLL 0
 #else
     #define SUSPENDERS_HAS_IOURING 0
     #define SUSPENDERS_HAS_KQUEUE  0
@@ -191,7 +198,9 @@ typedef _Atomic uintptr_t          suspenders_atomic_uintptr_t;
         #include <sys/syscall.h>
     #endif
     #include <netinet/tcp.h>
-    #include <sys/un.h>
+    #if !defined(SUSPENDERS_PLATFORM_WASM)
+        #include <sys/un.h>
+    #endif
 #endif
 
 /* NOTE: liburing.h is only needed by the implementation and is included
@@ -323,8 +332,17 @@ typedef struct {
     void *d[8];    /* d8-d15 (NEON/VFP callee-saved) */
 } suspenders_ctx_t;
 
+#elif defined(SUSPENDERS_PLATFORM_WASM)
+
+/* wasm32 has no C call stack in linear memory, so there is nothing to
+ * swap. The struct exists so suspenders_cr_t layout still compiles;
+ * spawn refuses stackful coroutines (SUSPENDERS_PERM). */
+typedef struct {
+    SUSPENDERS_ALIGNAS(SUSPENDERS_CACHELINE) unsigned char pad[SUSPENDERS_CACHELINE];
+} suspenders_ctx_t;
+
 #else
-    #error "libsuspenders: only x86_64 and aarch64 supported"
+    #error "libsuspenders: only x86_64, aarch64, Windows fibers, and Wasm/Emscripten supported"
 #endif
 
 /* Work queue node for blocking operations (channels, mutexes, conds, ...).
@@ -613,6 +631,13 @@ const char *suspenders_strerror(int err);
  * timer is pending, or once suspenders_request_stop has been called. It
  * may be called again after spawning more work, unless stop was requested:
  * then shut down before the next init.
+ * pump is one scheduler slice on the init/run thread. timeout_ms is used
+ * only when the ready queue is empty: 0 never parks, >0 parks up to that
+ * many milliseconds (capped by the next timer), <0 parks until a timer or
+ * wake (the same idle wait run uses). Returns 1 if work, parked
+ * coroutines, or timers remain, 0 if the runtime is drained or stop was
+ * requested. run is the loop `while (suspenders_pump(-1)) {}` with the
+ * main coroutine left RUNNING for the whole call.
  * request_stop is safe from any thread. It asks every worker, including
  * the thread blocked in run, to leave the loop while coroutines are still
  * parked. The init thread then calls shutdown.
@@ -623,6 +648,7 @@ const char *suspenders_strerror(int err);
  * shutdown do not run. init returns SUSPENDERS_OK or an error (never aborts). */
 int  suspenders_init(unsigned num_workers, unsigned queue_hint);
 void suspenders_run(void);
+int  suspenders_pump(int timeout_ms);
 void suspenders_request_stop(void);
 void suspenders_shutdown(void);
 
@@ -962,7 +988,11 @@ static suspenders_atomic_int s_injector_count = 0;
 
 /* --- worker wake fd (eventfd on Linux, pipe elsewhere) ------------------- */
 static bool s_wake_fd_create(suspenders_worker_t *w) {
-#if SUSPENDERS_PLATFORM_LINUX
+#if defined(SUSPENDERS_PLATFORM_WASM)
+    /* No eventfd/pipe wait; pump(0) never parks. */
+    w->wake_rd = w->wake_wr = SUSPENDERS_INVALID_SOCK;
+    return true;
+#elif SUSPENDERS_PLATFORM_LINUX
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (fd < 0) return false;
     w->wake_rd = w->wake_wr = fd;
@@ -983,7 +1013,7 @@ static bool s_wake_fd_create(suspenders_worker_t *w) {
 }
 
 static void s_wake_fd_destroy(suspenders_worker_t *w) {
-#ifndef SUSPENDERS_PLATFORM_WINDOWS
+#if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
     if (w->wake_rd >= 0) close(w->wake_rd);
     if (w->wake_wr >= 0 && w->wake_wr != w->wake_rd) close(w->wake_wr);
 #endif
@@ -991,7 +1021,7 @@ static void s_wake_fd_destroy(suspenders_worker_t *w) {
 }
 
 static void s_wake_drain(suspenders_worker_t *w) {
-#ifndef SUSPENDERS_PLATFORM_WINDOWS
+#if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
     char buf[64];
     while (read(w->wake_rd, buf, sizeof(buf)) > 0) { /* drain */ }
 #else
@@ -1002,7 +1032,7 @@ static void s_wake_drain(suspenders_worker_t *w) {
 /* Kick a worker if (and only if) it might be parked. The eventfd stays
  * readable until drained, so signal-vs-park races cannot lose the wake. */
 static void s_worker_signal(suspenders_worker_t *w) {
-#ifndef SUSPENDERS_PLATFORM_WINDOWS
+#if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
     if (w->wake_wr < 0) return;
     if (suspenders_atomic_load(w->parked, SUSPENDERS_MEMORY_ORDER_SEQ_CST)) {
 #if SUSPENDERS_PLATFORM_LINUX
@@ -1373,6 +1403,17 @@ static inline void suspenders_make_context(suspenders_ctx_t *ctx, void *stack_ba
 
 static inline void suspenders_ctx_switch(suspenders_ctx_t *old, suspenders_ctx_t *new_ctx) {
     _suspenders_asm_switch(old, new_ctx);
+}
+
+#elif defined(SUSPENDERS_PLATFORM_WASM)
+
+static inline void suspenders_make_context(suspenders_ctx_t *ctx, void *stack_base, size_t stack_size,
+                                    void (*func)(void*), void *arg) {
+    (void)ctx; (void)stack_base; (void)stack_size; (void)func; (void)arg;
+}
+
+static inline void suspenders_ctx_switch(suspenders_ctx_t *old, suspenders_ctx_t *new_ctx) {
+    (void)old; (void)new_ctx;
 }
 
 #endif /* Architecture-specific context switch */
@@ -1920,6 +1961,13 @@ int suspenders_deadline(uint64_t deadline_ns) {
 
 static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
                                      suspenders_qos_t qos, bool daemon) {
+#if defined(SUSPENDERS_PLATFORM_WASM)
+    /* wasm32 cannot swap a C call stack. Drive work with suspenders_pump
+     * from the JS host; stackful hoses/channels come later via JSPI. */
+    (void)func; (void)arg; (void)qos; (void)daemon;
+    suspenders_errno = SUSPENDERS_PERM;
+    return NULL;
+#else
     if (SUSPENDERS_UNLIKELY(!suspenders_atomic_load(s_runtime_up,
                                                     SUSPENDERS_MEMORY_ORDER_ACQUIRE))) {
         suspenders_errno = SUSPENDERS_NOTINIT;
@@ -2002,6 +2050,7 @@ static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
     }
 
     return cr;
+#endif /* !SUSPENDERS_PLATFORM_WASM */
 }
 
 suspenders_cr_t* suspenders_spawn(void (*func)(void*), void *arg, suspenders_qos_t qos) {
@@ -2884,6 +2933,7 @@ struct suspenders_backend_s {
 #define SUSPENDERS_BE_KQUEUE   2
 #define SUSPENDERS_BE_WSAPOLL  3
 #define SUSPENDERS_BE_POLL     4
+#define SUSPENDERS_BE_NOP      5   /* Wasm/Emscripten: no fd wait; pump(0) only */
 
 /* Backend API */
 static suspenders_backend_t* s_backend_create(unsigned hint);
@@ -3349,17 +3399,24 @@ static int s_poll_wait(suspenders_backend_t *be, int timeout_ms) {
 /* --- unified backend dispatch -------------------------------------------- */
 
 static suspenders_backend_t* s_backend_create(unsigned hint) {
-#if SUSPENDERS_HAS_IOURING
+#if defined(SUSPENDERS_PLATFORM_WASM)
+    (void)hint;
+    suspenders_backend_t *be = (suspenders_backend_t*)malloc(sizeof(*be));
+    if (!be) return NULL;
+    memset(be, 0, sizeof(*be));
+    be->type = SUSPENDERS_BE_NOP;
+    return be;
+#elif SUSPENDERS_HAS_IOURING
     if (s_kernel_iouring_reliable()) {
         suspenders_backend_t *be = s_iou_create(hint);
         if (be) return be;
     }
 #endif
-#if SUSPENDERS_HAS_KQUEUE
+#if !defined(SUSPENDERS_PLATFORM_WASM) && SUSPENDERS_HAS_KQUEUE
     return s_kq_create(hint);
-#elif SUSPENDERS_HAS_POLL || SUSPENDERS_HAS_WSAPOLL
+#elif !defined(SUSPENDERS_PLATFORM_WASM) && (SUSPENDERS_HAS_POLL || SUSPENDERS_HAS_WSAPOLL)
     return s_poll_create(hint);
-#else
+#elif !defined(SUSPENDERS_PLATFORM_WASM)
     (void)hint;
     return NULL;
 #endif
@@ -3991,7 +4048,7 @@ static const suspenders_transport_ops_t udp_transport_ops = {
 /* ============================================================================
  * UNIX DOMAIN SOCKET TRANSPORT (POSIX only)
  * ============================================================================ */
-#if !defined(SUSPENDERS_PLATFORM_WINDOWS)
+#if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
 
 static bool unix_dial(suspenders_hose_t *h, const char *path, int port) {
     (void)port;
@@ -5027,77 +5084,101 @@ static bool s_run_complete(void) {
            suspenders_timer_heap.count == 0;
 }
 
+/* One scheduler slice. timeout_ms is used only when idle:
+ *   0  = never park (fire already-due timers, then return)
+ *  >0  = park up to that many ms, capped by the next timer
+ *  <0  = park until a timer or wake (suspenders_run idle wait)
+ * Returns 1 if the caller should pump again, 0 to leave the loop
+ * (stop requested, or run-caller and the runtime is drained). */
+static int s_worker_step(bool is_run_caller, int timeout_ms) {
+    suspenders_worker_t *w = s_worker;
+    if (SUSPENDERS_UNLIKELY(suspenders_atomic_load(s_stop,
+                                SUSPENDERS_MEMORY_ORDER_ACQUIRE))) return 0;
+
+    if (suspenders_atomic_load(w->inbox, SUSPENDERS_MEMORY_ORDER_RELAXED)) {
+        s_inbox_drain();
+    }
+
+    suspenders_cr_t *cr = suspenders_ready_dequeue();
+    if (!cr) cr = s_injector_take();
+    if (cr) {
+        suspenders_running = cr;
+        cr->state = SUSPENDERS_STATE_RUNNING;
+        suspenders_ctx_switch(&suspenders_main_cr->ctx, &cr->ctx);
+        suspenders_running = suspenders_main_cr;
+        /* A wake arrived (via inbox) while the cr was READY/RUNNING and
+         * could not be delivered then; it may have been meant for the
+         * park the cr just entered — re-deliver now. */
+        if (SUSPENDERS_UNLIKELY(cr->pending_wake) &&
+            cr->state != SUSPENDERS_STATE_DONE) {
+            cr->pending_wake = 0;
+            s_inbox_deliver(cr);
+        }
+        return 1;
+    }
+
+    s_zombie_reap();
+
+    if (is_run_caller && s_run_complete()) return 0;
+
+    /* Idle: fire due timers without parking, or park for a wait. */
+    int wait_ms = -1;
+    if (suspenders_timer_heap.count > 0) {
+        uint64_t now = suspenders_now_ns();
+        uint64_t next = suspenders_timer_heap.data[0]->deadline_ns;
+        if (next <= now) {
+            wait_ms = 0;
+        } else {
+            uint64_t delta_ns = next - now;
+            wait_ms = (int)(delta_ns / 1000000);
+            if (wait_ms < 1) wait_ms = 1;
+        }
+    }
+
+    if (timeout_ms == 0) {
+        suspenders_timer_fire_expired();
+        if (is_run_caller && s_run_complete()) return 0;
+        return 1;
+    }
+    if (timeout_ms > 0) {
+        if (wait_ms < 0 || wait_ms > timeout_ms) wait_ms = timeout_ms;
+    }
+
+    memento_thread_heap_flush(memento_thread_heap_get());
+    /* Park protocol: set parked, then re-check every wake source
+     * (including run-completion for worker 0). A producer either sees
+     * parked==1 and writes the eventfd, or we see its work here. */
+    suspenders_atomic_store(w->parked, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+    if (suspenders_atomic_load(w->inbox, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
+        suspenders_atomic_load(s_injector_count, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
+        !suspenders_atomic_load(s_stop, SUSPENDERS_MEMORY_ORDER_SEQ_CST) &&
+        !(is_run_caller && s_run_complete())) {
+        if (suspenders_backend) {
+            s_backend_wait(suspenders_backend, wait_ms);
+        } else if (wait_ms > 0) {
+#ifdef SUSPENDERS_PLATFORM_WINDOWS
+            Sleep((DWORD)wait_ms);
+#else
+            struct timespec ts;
+            ts.tv_sec = wait_ms / 1000;
+            ts.tv_nsec = (wait_ms % 1000) * 1000000LL;
+            nanosleep(&ts, NULL);
+#endif
+        }
+    }
+    suspenders_atomic_store(w->parked, 0, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+    suspenders_timer_fire_expired();
+    if (is_run_caller && s_run_complete()) return 0;
+    if (SUSPENDERS_UNLIKELY(suspenders_atomic_load(s_stop,
+                                SUSPENDERS_MEMORY_ORDER_ACQUIRE))) return 0;
+    return 1;
+}
+
 /* The scheduler loop every worker runs. Worker 0 (the suspenders_run
  * caller) exits when the runtime drains; helpers run until shutdown. */
 static void s_worker_loop(bool is_run_caller) {
-    suspenders_worker_t *w = s_worker;
     for (;;) {
-        if (SUSPENDERS_UNLIKELY(suspenders_atomic_load(s_stop,
-                                    SUSPENDERS_MEMORY_ORDER_ACQUIRE))) break;
-
-        if (suspenders_atomic_load(w->inbox, SUSPENDERS_MEMORY_ORDER_RELAXED)) {
-            s_inbox_drain();
-        }
-
-        suspenders_cr_t *cr = suspenders_ready_dequeue();
-        if (!cr) cr = s_injector_take();
-        if (cr) {
-            suspenders_running = cr;
-            cr->state = SUSPENDERS_STATE_RUNNING;
-            suspenders_ctx_switch(&suspenders_main_cr->ctx, &cr->ctx);
-            suspenders_running = suspenders_main_cr;
-            /* A wake arrived (via inbox) while the cr was READY/RUNNING and
-             * could not be delivered then; it may have been meant for the
-             * park the cr just entered — re-deliver now. */
-            if (SUSPENDERS_UNLIKELY(cr->pending_wake) &&
-                cr->state != SUSPENDERS_STATE_DONE) {
-                cr->pending_wake = 0;
-                s_inbox_deliver(cr);
-            }
-            continue;
-        }
-
-        s_zombie_reap();
-
-        if (is_run_caller && s_run_complete()) break;
-
-        /* Idle: flush foreign frees back to our heap, then park. */
-        int timeout_ms = -1;
-        if (suspenders_timer_heap.count > 0) {
-            uint64_t now = suspenders_now_ns();
-            uint64_t next = suspenders_timer_heap.data[0]->deadline_ns;
-            if (next <= now) {
-                timeout_ms = 0;
-            } else {
-                uint64_t delta_ns = next - now;
-                timeout_ms = (int)(delta_ns / 1000000);
-                if (timeout_ms < 1) timeout_ms = 1;
-            }
-        }
-        memento_thread_heap_flush(memento_thread_heap_get());
-        /* Park protocol: set parked, then re-check every wake source
-         * (including run-completion for worker 0). A producer either sees
-         * parked==1 and writes the eventfd, or we see its work here. */
-        suspenders_atomic_store(w->parked, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
-        if (suspenders_atomic_load(w->inbox, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
-            suspenders_atomic_load(s_injector_count, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
-            !suspenders_atomic_load(s_stop, SUSPENDERS_MEMORY_ORDER_SEQ_CST) &&
-            !(is_run_caller && s_run_complete())) {
-            if (suspenders_backend) {
-                s_backend_wait(suspenders_backend, timeout_ms);
-            } else if (timeout_ms > 0) {
-#ifdef SUSPENDERS_PLATFORM_WINDOWS
-                Sleep((DWORD)timeout_ms);
-#else
-                struct timespec ts;
-                ts.tv_sec = timeout_ms / 1000;
-                ts.tv_nsec = (timeout_ms % 1000) * 1000000LL;
-                nanosleep(&ts, NULL);
-#endif
-            }
-        }
-        suspenders_atomic_store(w->parked, 0, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
-        suspenders_timer_fire_expired();
+        if (!s_worker_step(is_run_caller, -1)) break;
     }
 }
 
@@ -5109,7 +5190,7 @@ static void s_worker_register_wake(suspenders_worker_t *w) {
         return;
     }
 #endif
-#if !defined(SUSPENDERS_PLATFORM_WINDOWS)
+#if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
     s_backend_register(suspenders_backend, w->wake_rd, POLLIN, NULL);
 #else
     (void)w;
@@ -5200,7 +5281,7 @@ int suspenders_init(unsigned num_workers, unsigned queue_hint) {
 #if defined(SUSPENDERS_HAVE_OPENSSL) && !defined(SUSPENDERS_PLATFORM_WINDOWS)
     suspenders_transport_register(&quic_transport_ops);
 #endif
-#if !defined(SUSPENDERS_PLATFORM_WINDOWS)
+#if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
     suspenders_transport_register(&unix_transport_ops);
 #endif
     suspenders_transport_register(&tty_transport_ops);
@@ -5209,6 +5290,9 @@ int suspenders_init(unsigned num_workers, unsigned queue_hint) {
     WSADATA wsaData;
     WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (num_workers > 1) num_workers = 1;   /* multi-worker is POSIX-only */
+#endif
+#if defined(SUSPENDERS_PLATFORM_WASM)
+    if (num_workers > 1) num_workers = 1;   /* no helper pthreads in the browser */
 #endif
     if (num_workers == 0) num_workers = 1;
 
@@ -5313,6 +5397,22 @@ void suspenders_run(void) {
     s_worker_loop(true);
 
     suspenders_main_cr->state = SUSPENDERS_STATE_READY;
+}
+
+int suspenders_pump(int timeout_ms) {
+    if (SUSPENDERS_UNLIKELY(!suspenders_initialized)) {
+        suspenders_errno = SUSPENDERS_NOTINIT;
+        return 0;
+    }
+
+    s_main_cr_get();
+    suspenders_running = suspenders_main_cr;
+    suspenders_main_cr->state = SUSPENDERS_STATE_RUNNING;
+
+    int more = s_worker_step(true, timeout_ms);
+
+    suspenders_main_cr->state = SUSPENDERS_STATE_READY;
+    return more;
 }
 
 void suspenders_request_stop(void) {
