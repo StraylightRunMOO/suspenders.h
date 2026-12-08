@@ -156,6 +156,9 @@ typedef struct hose_s {
  * ============================================================================ */
 
 void suspenders_init(unsigned num_workers, unsigned io_uring_entries);
+/* Define SUSPENDERS_NONBLOCKING_RUN in the implementation TU to return
+ * when no ready coroutine or completion exists. Default: blocking run.
+ * The owning runtime thread must call run again to make progress. */
 void suspenders_run(void);
 void suspenders_shutdown(void);
 
@@ -262,40 +265,38 @@ void suspenders_cr_exit(void);
  * Context layout: rsp@0, rbx@8, rbp@16, r12@24, r13@32, r14@40, r15@48
  */
 __attribute__((naked, noinline))
-void suspenders_ctx_switch(suspenders_ctx_t *old, suspenders_ctx_t *new) {
+void suspenders_ctx_switch(suspenders_ctx_t *old __attribute__((unused)),
+                           suspenders_ctx_t *new __attribute__((unused))) {
     __asm__ volatile (
-        "movq %%rsp,  0(%0)\n\t"   /* save old */
-        "movq %%rbx,  8(%0)\n\t"
-        "movq %%rbp, 16(%0)\n\t"
-        "movq %%r12, 24(%0)\n\t"
-        "movq %%r13, 32(%0)\n\t"
-        "movq %%r14, 40(%0)\n\t"
-        "movq %%r15, 48(%0)\n\t"
-        "movq  0(%1), %%rsp\n\t"   /* load new */
-        "movq  8(%1), %%rbx\n\t"
-        "movq 16(%1), %%rbp\n\t"
-        "movq 24(%1), %%r12\n\t"
-        "movq 32(%1), %%r13\n\t"
-        "movq 40(%1), %%r14\n\t"
-        "movq 48(%1), %%r15\n\t"
+        "movq %rsp,  0(%rdi)\n\t"   /* save old */
+        "movq %rbx,  8(%rdi)\n\t"
+        "movq %rbp, 16(%rdi)\n\t"
+        "movq %r12, 24(%rdi)\n\t"
+        "movq %r13, 32(%rdi)\n\t"
+        "movq %r14, 40(%rdi)\n\t"
+        "movq %r15, 48(%rdi)\n\t"
+        "movq  0(%rsi), %rsp\n\t"   /* load new */
+        "movq  8(%rsi), %rbx\n\t"
+        "movq 16(%rsi), %rbp\n\t"
+        "movq 24(%rsi), %r12\n\t"
+        "movq 32(%rsi), %r13\n\t"
+        "movq 40(%rsi), %r14\n\t"
+        "movq 48(%rsi), %r15\n\t"
         "ret\n\t"
-        : : "r"(old), "r"(new) : "memory"
     );
 }
 
 /* Trampoline: called when coroutine starts. 
  * r12 = arg, r13 = func (set in suspenders_make_context)
  */
-/* Coroutine exit handler - called when coroutine function returns */
-static void suspenders_cr_exit(void);
-
 __attribute__((naked, noinline))
 static void suspenders_ctx_trampoline(void) {
     __asm__ volatile (
-        "movq %%r12, %%rdi\n\t"    /* arg -> first parameter (rdi) */
-        "call *%%r13\n\t"          /* call func(arg) */
+        "movq %r12, %rdi\n\t"    /* arg -> first parameter (rdi) */
+        "call *%r13\n\t"          /* call func(arg) */
         /* When func returns, fall through to exit handler */
-        "jmp suspenders_cr_exit\n\t"
+        "call suspenders_cr_exit\n\t"
+        "ud2\n\t"
     );
 }
 
@@ -304,7 +305,8 @@ void suspenders_make_context(suspenders_ctx_t *ctx, void *stack_base, size_t sta
     uintptr_t sp = (uintptr_t)stack_base + stack_size;
     sp &= ~15UL;
     sp -= 8; 
-    *(uintptr_t*)sp = (uintptr_t)suspenders_cr_exit;   /* func return address */
+    /* ret enters trampoline with 16-byte alignment before its C calls. */
+    *(uintptr_t*)sp = (uintptr_t)suspenders_ctx_trampoline;
     ctx->rsp = sp;
     ctx->r12 = (uintptr_t)arg;
     ctx->r13 = (uintptr_t)func;
@@ -728,6 +730,10 @@ void suspenders_run(void) {
             }
             
             if (!found) {
+#ifdef SUSPENDERS_NONBLOCKING_RUN
+                /* Return to the owner so it can process external events. */
+                break;
+#else
                 /* Block until at least one CQE arrives */
                 int ret = io_uring_wait_cqe(&suspenders_ring_instance, &cqe);
                 if (ret == 0) {
@@ -738,6 +744,7 @@ void suspenders_run(void) {
                     }
                     io_uring_cqe_seen(&suspenders_ring_instance, cqe);
                 }
+#endif
             }
         }
     }
