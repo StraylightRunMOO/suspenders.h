@@ -404,6 +404,7 @@ typedef struct suspenders_cr_s {
     memento_arena_t *arena;       /* Stack arena (also holds this struct) */
     suspenders_wq_node_t  wq_node;
     int32_t          io_result;   /* Result from last I/O op */
+    uint64_t         io_deadline_ns; /* scoped hose deadline, coroutine-local */
     struct suspenders_cr_s *next;      /* Ready queue / injector linkage (owner thread) */
     /* Identity & introspection */
     uint64_t         id;
@@ -795,7 +796,11 @@ int  suspenders_chan_close(suspenders_chan_t *ch);
 int suspenders_select(suspenders_chan_op_t *ops, int n);
 int suspenders_select_dl(suspenders_chan_op_t *ops, int n, uint64_t deadline_ns);
 
-/* Hose API - transport agnostic async I/O. Blocking ops suspend the calling
+/* Hose API - transport agnostic async I/O. For stream sockets, one
+ * reader and one writer may park independently on the same fd on the
+ * same worker. Concurrent same-direction operations and closing a hose
+ * with an active waiter remain unsupported; stateful codecs (e.g. QUIC)
+ * can impose stricter single-owner rules. Blocking ops suspend the calling
  * coroutine; on failure they return -1 (or false) with suspenders_errno set
  * (CANCELED / TIMEDOUT / ERROR + errno). _dl variants take an absolute
  * deadline from suspenders_now_ns (0 = wait forever) and fail with
@@ -2939,7 +2944,7 @@ struct suspenders_backend_s {
 static suspenders_backend_t* s_backend_create(unsigned hint);
 static void s_backend_destroy(suspenders_backend_t *be);
 static int s_backend_register(suspenders_backend_t *be, suspenders_sock_t fd, uint32_t events, suspenders_cr_t *cr);
-static void s_backend_unregister(suspenders_backend_t *be, suspenders_sock_t fd);
+static void s_backend_unregister(suspenders_backend_t *be, suspenders_sock_t fd, uint32_t events, suspenders_cr_t *cr);
 static int s_backend_wait(suspenders_backend_t *be, int timeout_ms);
 
 static inline bool s_backend_is_iouring(void) {
@@ -2963,12 +2968,20 @@ typedef struct suspenders_io_op_s {
     suspenders_atomic_int completed;  /* 0/1 */
 } suspenders_io_op_t;
 
-/* Per-op deadline for the next blocking I/O call on this thread, set by the
- * hose _dl wrappers (0 = none). Merged with an armed suspenders_deadline. */
-static SUSPENDERS_TLS uint64_t s_io_deadline_ns = 0;
+/* The current hose operation can park, and another coroutine can enter
+ * a different hose operation before it wakes. Store the scoped deadline
+ * in the running coroutine, not shared worker TLS. Only calls outside
+ * stackful coroutines use the host-thread fallback. The lvalue is also
+ * used by transports that scope intermediate operation deadlines. */
+static SUSPENDERS_TLS uint64_t s_host_io_deadline_ns = 0;
+static inline uint64_t *s_io_deadline_slot(void) {
+    suspenders_cr_t *cr = suspenders_running;
+    return cr && cr != suspenders_main_cr ? &cr->io_deadline_ns : &s_host_io_deadline_ns;
+}
+#define s_io_deadline_ns (*s_io_deadline_slot())
 
 static uint64_t s_io_effective_deadline(suspenders_cr_t *cr) {
-    uint64_t dl = s_io_deadline_ns;
+    uint64_t dl = cr ? cr->io_deadline_ns : s_host_io_deadline_ns;
     if (cr && cr->deadline_armed) {
         uint64_t cdl = cr->deadline_timer.deadline_ns;
         if (!dl || cdl < dl) dl = cdl;
@@ -3245,10 +3258,21 @@ static int s_kq_register(suspenders_backend_t *be, suspenders_sock_t fd, uint32_
     return kevent(be->kqueue.kq, ev, nev, NULL, 0, NULL);
 }
 
-static void s_kq_unregister(suspenders_backend_t *be, suspenders_sock_t fd) {
-    (void)be;
-    (void)fd;
-    /* EV_ONESHOT auto-deletes after trigger. */
+static void s_kq_unregister(suspenders_backend_t *be, suspenders_sock_t fd,
+                            uint32_t events, suspenders_cr_t *cr) {
+    (void)cr;
+    /* A canceled/timed-out wait may not have triggered EV_ONESHOT.
+     * Delete only its filter; the other direction can still be parked.
+     * ENOENT is normal if the readiness event already consumed it. */
+    struct kevent ev;
+    if (events & POLLIN) {
+        EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        (void)kevent(be->kqueue.kq, &ev, 1, NULL, 0, NULL);
+    }
+    if (events & POLLOUT) {
+        EV_SET(&ev, (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        (void)kevent(be->kqueue.kq, &ev, 1, NULL, 0, NULL);
+    }
 }
 
 static int s_kq_wait(suspenders_backend_t *be, int timeout_ms) {
@@ -3315,10 +3339,21 @@ static void s_poll_destroy(suspenders_backend_t *be) {
 
 static int s_poll_register(suspenders_backend_t *be, suspenders_sock_t fd, uint32_t events, suspenders_cr_t *cr) {
     if (be->poll.nfds >= be->poll.cap) {
+        if (be->poll.cap > INT_MAX / 2) return -1;
         int new_cap = be->poll.cap * 2;
-        struct pollfd *new_fds = (struct pollfd*)realloc(be->poll.fds, sizeof(struct pollfd) * new_cap);
-        suspenders_cr_t **new_crs = (suspenders_cr_t**)realloc(be->poll.crs, sizeof(suspenders_cr_t*) * new_cap);
-        if (!new_fds || !new_crs) return -1;
+        /* Grow the parallel arrays transactionally: realloc on either
+         * alone could invalidate the old array if the other fails. */
+        struct pollfd *new_fds = (struct pollfd*)malloc(sizeof(struct pollfd) * (size_t)new_cap);
+        suspenders_cr_t **new_crs = (suspenders_cr_t**)malloc(sizeof(*new_crs) * (size_t)new_cap);
+        if (!new_fds || !new_crs) {
+            free(new_fds);
+            free(new_crs);
+            return -1;
+        }
+        memcpy(new_fds, be->poll.fds, sizeof(*new_fds) * (size_t)be->poll.nfds);
+        memcpy(new_crs, be->poll.crs, sizeof(*new_crs) * (size_t)be->poll.nfds);
+        free(be->poll.fds);
+        free(be->poll.crs);
         be->poll.fds = new_fds;
         be->poll.crs = new_crs;
         be->poll.cap = new_cap;
@@ -3332,11 +3367,12 @@ static int s_poll_register(suspenders_backend_t *be, suspenders_sock_t fd, uint3
     return 0;
 }
 
-static void s_poll_unregister(suspenders_backend_t *be, suspenders_sock_t fd) {
+static void s_poll_unregister(suspenders_backend_t *be, suspenders_sock_t fd,
+                             suspenders_cr_t *cr) {
     int j = 0;
     for (int i = 0; i < be->poll.nfds; i++) {
-        if ((suspenders_sock_t)be->poll.fds[i].fd == fd) {
-            continue; /* skip - consumed or cancelled */
+        if ((suspenders_sock_t)be->poll.fds[i].fd == fd && be->poll.crs[i] == cr) {
+            continue; /* only this coroutine's consumed or canceled wait */
         }
         be->poll.fds[j] = be->poll.fds[i];
         be->poll.crs[j] = be->poll.crs[i];
@@ -3455,17 +3491,18 @@ static int s_backend_register(suspenders_backend_t *be, suspenders_sock_t fd, ui
     }
 }
 
-static void s_backend_unregister(suspenders_backend_t *be, suspenders_sock_t fd) {
+static void s_backend_unregister(suspenders_backend_t *be, suspenders_sock_t fd,
+                                 uint32_t events, suspenders_cr_t *cr) {
     if (!be) return;
     switch (be->type) {
 #if SUSPENDERS_HAS_KQUEUE
-    case SUSPENDERS_BE_KQUEUE:  s_kq_unregister(be, fd); return;
+    case SUSPENDERS_BE_KQUEUE:  s_kq_unregister(be, fd, events, cr); return;
 #endif
 #if SUSPENDERS_HAS_POLL || SUSPENDERS_HAS_WSAPOLL
     case SUSPENDERS_BE_POLL:
-    case SUSPENDERS_BE_WSAPOLL: s_poll_unregister(be, fd); return;
+    case SUSPENDERS_BE_WSAPOLL: (void)events; s_poll_unregister(be, fd, cr); return;
 #endif
-    default: (void)fd; return;
+    default: (void)fd; (void)events; (void)cr; return;
     }
 }
 
@@ -3581,7 +3618,7 @@ static int s_io_wait_ready(suspenders_sock_t fd, uint32_t events) {
     }
     suspenders_suspend();
     if (armed) s_timer_disarm(&t);
-    s_backend_unregister(suspenders_backend, fd);
+    s_backend_unregister(suspenders_backend, fd, events, cr);
     if (SUSPENDERS_UNLIKELY(cr->io_result == -1)) {
         suspenders_atomic_exchange(cr->cancel_requested, 0,
                                    SUSPENDERS_MEMORY_ORDER_RELAXED);
@@ -4283,44 +4320,50 @@ int suspenders_hose_sockname(suspenders_hose_t *d, struct sockaddr *addr, sockle
 
 /* _dl variants: arm the TLS per-op deadline consumed by the I/O layer. */
 bool suspenders_hose_dial_dl(suspenders_hose_t *d, const char *uri, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     bool ok = suspenders_hose_dial(d, uri);
-    s_io_deadline_ns = 0;
+    s_io_deadline_ns = saved;
     return ok;
 }
 
 bool suspenders_hose_accept_dl(suspenders_hose_t *d, suspenders_hose_t *client, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     bool ok = suspenders_hose_accept(d, client);
-    s_io_deadline_ns = 0;
+    s_io_deadline_ns = saved;
     return ok;
 }
 
 ssize_t suspenders_hose_read_dl(suspenders_hose_t *d, void *dest, size_t len, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     ssize_t n = suspenders_hose_read(d, dest, len);
-    s_io_deadline_ns = 0;
+    s_io_deadline_ns = saved;
     return n;
 }
 
 ssize_t suspenders_hose_write_dl(suspenders_hose_t *d, const void *src, size_t len, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     ssize_t n = suspenders_hose_write(d, src, len);
-    s_io_deadline_ns = 0;
+    s_io_deadline_ns = saved;
     return n;
 }
 
 ssize_t suspenders_hose_recvfrom_dl(suspenders_hose_t *d, void *dest, size_t len, struct sockaddr *addr, socklen_t *addrlen, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     ssize_t n = suspenders_hose_recvfrom(d, dest, len, addr, addrlen);
-    s_io_deadline_ns = 0;
+    s_io_deadline_ns = saved;
     return n;
 }
 
 ssize_t suspenders_hose_sendto_dl(suspenders_hose_t *d, const void *src, size_t len, const struct sockaddr *addr, socklen_t addrlen, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     ssize_t n = suspenders_hose_sendto(d, src, len, addr, addrlen);
-    s_io_deadline_ns = 0;
+    s_io_deadline_ns = saved;
     return n;
 }
 
