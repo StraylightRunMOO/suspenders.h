@@ -176,6 +176,14 @@ add_suspenders_executable(suspenders-tests-poll tests/test_main.c)
 target_compile_definitions(suspenders-tests-poll PRIVATE SUSPENDERS_FORCE_POLL)
 add_test(NAME suspenders_unit_tests_poll COMMAND suspenders-tests-poll)
 
+if(NOT EMSCRIPTEN AND NOT WIN32)
+    add_suspenders_executable(suspenders-duplex-poll tests/test_duplex_io.c)
+    target_compile_definitions(suspenders-duplex-poll PRIVATE SUSPENDERS_FORCE_POLL)
+    add_test(NAME suspenders_duplex_poll COMMAND suspenders-duplex-poll)
+    add_suspenders_executable(suspenders-duplex tests/test_duplex_io.c)
+    add_test(NAME suspenders_duplex COMMAND suspenders-duplex)
+endif()
+
 # Benchmarks
 add_suspenders_executable(suspenders-benchmark benchmarks/benchmark_suspenders.c)
 target_link_libraries(suspenders-benchmark PRIVATE ${MATH_LIBRARY})
