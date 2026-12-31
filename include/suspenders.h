@@ -6,9 +6,9 @@
  * Version
  * ============================================================================ */
 #define SUSPENDERS_VERSION_MAJOR 1
-#define SUSPENDERS_VERSION_MINOR 2
-#define SUSPENDERS_VERSION_PATCH 2
-#define SUSPENDERS_VERSION "1.2.2"
+#define SUSPENDERS_VERSION_MINOR 3
+#define SUSPENDERS_VERSION_PATCH 0
+#define SUSPENDERS_VERSION "1.3.0"
 #define SUSPENDERS_VERSION_NUMBER \
     (SUSPENDERS_VERSION_MAJOR * 10000 + SUSPENDERS_VERSION_MINOR * 100 + SUSPENDERS_VERSION_PATCH)
 
@@ -3368,7 +3368,7 @@ static int s_poll_register(suspenders_backend_t *be, suspenders_sock_t fd, uint3
 }
 
 static void s_poll_unregister(suspenders_backend_t *be, suspenders_sock_t fd,
-                             suspenders_cr_t *cr) {
+                              suspenders_cr_t *cr) {
     int j = 0;
     for (int i = 0; i < be->poll.nfds; i++) {
         if ((suspenders_sock_t)be->poll.fds[i].fd == fd && be->poll.crs[i] == cr) {
@@ -4318,7 +4318,9 @@ int suspenders_hose_sockname(suspenders_hose_t *d, struct sockaddr *addr, sockle
     return SUSPENDERS_OK;
 }
 
-/* _dl variants: arm the TLS per-op deadline consumed by the I/O layer. */
+/* _dl variants: scope a deadline to this call and restore the previous
+ * one on return. On a coroutine the slot is cr->io_deadline_ns, so a
+ * second coroutine's hose op cannot clobber it. */
 bool suspenders_hose_dial_dl(suspenders_hose_t *d, const char *uri, uint64_t deadline_ns) {
     uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;

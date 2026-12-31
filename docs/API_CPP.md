@@ -1,6 +1,6 @@
 # Suspenders C++ API
 
-Reference for `suspenders.hpp`, version 1.2.2. The C calls are in
+Reference for `suspenders.hpp`, version 1.3.0. The C calls are in
 [API.md](API.md). This header wraps them. Every type has `native()` for
 the moment you need the C object back. That moment arrives. It is not a
 failure of character.
@@ -294,7 +294,9 @@ else if (idx == 1) std::printf("B %d\n", val_b);
 ## Hose
 
 Move-only. The destructor closes. Move it into the coroutine that will
-read it. Do not copy it. There is no copy.
+read it. Do not copy it. There is no copy. A `_dl` deadline stays on the
+calling coroutine. One reader and one writer may park on the same stream
+socket. A QUIC hose has one owner.
 
 ```cpp
 class Hose {

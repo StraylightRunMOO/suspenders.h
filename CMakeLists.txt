@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libsuspenders VERSION 1.2.2 LANGUAGES C CXX)
+project(libsuspenders VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -176,6 +176,7 @@ add_suspenders_executable(suspenders-tests-poll tests/test_main.c)
 target_compile_definitions(suspenders-tests-poll PRIVATE SUSPENDERS_FORCE_POLL)
 add_test(NAME suspenders_unit_tests_poll COMMAND suspenders-tests-poll)
 
+# One reader and one writer on one stream socket, native backend and poll.
 if(NOT EMSCRIPTEN AND NOT WIN32)
     add_suspenders_executable(suspenders-duplex-poll tests/test_duplex_io.c)
     target_compile_definitions(suspenders-duplex-poll PRIVATE SUSPENDERS_FORCE_POLL)

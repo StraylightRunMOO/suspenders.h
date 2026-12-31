@@ -5,7 +5,7 @@ its own stack. When that function waits, the stack stays put and the OS
 thread runs something else. One header contains the switch, the scheduler,
 channels, locks, task queues, and byte-stream I/O.
 
-Version 1.2.2. MIT, see `LICENSE`.
+Version 1.3.0. MIT, see `LICENSE`.
 
 ## What
 
@@ -138,7 +138,10 @@ to force `poll` even when io_uring is available.
 `suspenders_now_ns`. On io_uring the deadline is a linked timeout, so the
 kernel cancels the operation. It is not left running while the coroutine
 has already moved on. Cancel of a coroutine in an io_uring operation
-submits `IORING_OP_ASYNC_CANCEL`.
+submits `IORING_OP_ASYNC_CANCEL`. A hose `_dl` deadline sits on the
+calling coroutine and is restored when the call returns, so two parked
+operations keep two clocks. A plain stream socket may have one reader
+and one writer parked on the same worker. A QUIC hose has one owner.
 
 **Why.** The coroutine should read the way a thread reads. The worker
 should learn that the read finished in the same loop that runs timers and

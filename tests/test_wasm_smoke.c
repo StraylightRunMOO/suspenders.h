@@ -20,7 +20,7 @@ static void hello(void *arg) {
 }
 
 int main(void) {
-    if (strcmp(SUSPENDERS_VERSION, "1.2.2") != 0) {
+    if (strcmp(SUSPENDERS_VERSION, "1.3.0") != 0) {
         fprintf(stderr, "version %s\n", SUSPENDERS_VERSION);
         return 1;
     }

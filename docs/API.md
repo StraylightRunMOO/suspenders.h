@@ -1,6 +1,6 @@
 # Suspenders C API
 
-Reference for `suspenders.h`, version 1.2.2. The C++ wrappers are in
+Reference for `suspenders.h`, version 1.3.0. The C++ wrappers are in
 [API_CPP.md](API_CPP.md). They call this. When the two disagree, this is
 the one the machine runs.
 
@@ -100,6 +100,13 @@ On io_uring a hose deadline is a linked timeout. The kernel cancels the
 operation. The coroutine does not return while the read keeps running in
 the background, which is the sort of bug that passes a unit test and fails
 a Tuesday.
+
+A hose `_dl` deadline is stored on the calling coroutine and restored
+when that call returns. Two coroutines blocked in hose operations keep
+separate clocks. On a plain stream socket the worker can park one reader
+and one writer on the same fd. A second waiter in the same direction, or
+a close while a waiter is still parked, is unsupported. A QUIC hose has
+a single owner.
 
 ### Priority
 
