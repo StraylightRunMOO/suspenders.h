@@ -1815,6 +1815,7 @@ static const suspenders_transport_ops_t quic_transport_ops = {
     .recvfrom = NULL,
     .sendto = NULL,
     .close = quic_close,
+    .write_some = NULL,
 };
 
 #endif /* OPENSSL && !Windows */

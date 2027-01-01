@@ -90,13 +90,21 @@ Their cleanup handlers do not run.
 
 **How.** Each worker has four ready lists (`REALTIME`, `HIGH`, `NORMAL`,
 `LOW`), a timer heap, and an I/O backend. A new coroutine enters a global
-injector and is pinned to the worker that first runs it. A wake from
-another worker is a push onto that owner's MPSC inbox and a write to its
-eventfd. The waker holds `waker_busy` until the waiter has committed, so
+injector and is pinned to the worker that first runs it. Explicit
+`suspenders_spawn_on(worker, fn, arg, qos)` instead admits a fresh
+coroutine only on its requested worker: local admission goes directly
+to that worker's ready queue, remote admission goes through a separate
+MPSC mailbox. `suspenders_spawn_local` selects the caller's own worker.
+A wake from another worker is a push onto that owner's MPSC wake inbox
+and a write to its eventfd. The waker holds `waker_busy` until the waiter has committed, so
 the waiter cannot be resumed halfway through the decision.
 
 **Why.** After the pin, the ready list is private. The yield path takes no
-lock. The inbox exists only for the wake that originates elsewhere.
+lock. Remote admission is separate from wake delivery: a fresh
+coroutine is not yet pinned and cannot be a parked waiter. Admission
+is drained into the existing QoS FIFOs before selecting local work.
+Ordinary unbound spawns still use the global injector; affinity is
+not CPU pinning, and no suspended stack migrates.
 
 **Why not one OS thread per connection.** The stack, the kernel scheduler,
 and the cache footprint are then paid per wait. The thing you have
@@ -142,6 +150,25 @@ submits `IORING_OP_ASYNC_CANCEL`. A hose `_dl` deadline sits on the
 calling coroutine and is restored when the call returns, so two parked
 operations keep two clocks. A plain stream socket may have one reader
 and one writer parked on the same worker. A QUIC hose has one owner.
+
+TCP and Unix stream hoses also expose `suspenders_hose_write_some`
+and `suspenders_hose_write_some_dl`. These return the exact accepted
+prefix (possibly short) or an error before progress; the caller can
+advance an immutable output lease by the return value and reacquire.
+Unlike the existing write-all helper, they never obscure a positive
+prefix by trying to write the remainder and subsequently failing.
+The zero-length operation returns zero. Other transports must explicitly
+opt in via the new trailing `write_some` vtable field; unsupported calls
+return `SUSPENDERS_NOTFOUND` rather than falling back to write-all.
+Custom transport tables should be rebuilt against this header and can
+leave the optional field NULL.
+
+TCP and UDP listeners bind the numeric IPv4 address in their URI.
+`127.0.0.1` is loopback only; `0.0.0.0` or `*` explicitly requests all
+interfaces. Port zero requests an ephemeral port. Ports must be decimal
+0–65535 with no trailing characters; malformed URIs or unsupported host
+names fail rather than implicitly broadening the bind. DNS and IPv6
+resolution are not introduced by this change.
 
 **Why.** The coroutine should read the way a thread reads. The worker
 should learn that the read finished in the same loop that runs timers and
@@ -316,12 +343,15 @@ int main(void) {
 }
 ```
 
-Nothing runs until `suspenders_run`. A blocking call outside a coroutine
-returns `SUSPENDERS_PERM`. From a foreign thread the legal entries are
-`suspenders_spawn`, `suspenders_go`, `suspenders_resume`,
-`suspenders_cancel`, and `suspenders_request_stop`. A foreign spawn sits
-in the injector until some worker picks it up, and then it is pinned
-there. `init`, `run`, and `shutdown` stay on one thread.
+Worker zero executes work when pumped or run; helper workers begin
+running after initialization. From a foreign thread the legal entries
+include `suspenders_spawn`, `suspenders_go`, `suspenders_spawn_on`,
+`suspenders_worker_count`, `suspenders_worker_index`, `suspenders_resume`,
+`suspenders_cancel`, and `suspenders_request_stop`. A normal foreign spawn
+sits in the injector until some worker picks it up, and then it is pinned
+there. `init`, `run`, and `shutdown` stay on one thread. Coordinate spawns
+with shutdown and synchronize borrowed coroutine-handle lifetime before
+cross-thread use: a fast coroutine can finish before its spawner next runs.
 
 ```c
 int  suspenders_init(unsigned num_workers, unsigned queue_hint);
@@ -331,6 +361,12 @@ void suspenders_shutdown(void);
 
 suspenders_cr_t *suspenders_spawn(void (*fn)(void *), void *arg, suspenders_qos_t qos);
 suspenders_cr_t *suspenders_go(void (*fn)(void *), void *arg);  /* NORMAL */
+unsigned suspenders_worker_count(void);   /* 0 outside initialized runtime */
+int suspenders_worker_index(void);        /* -1 on a foreign thread */
+suspenders_cr_t *suspenders_spawn_on(unsigned worker, void (*fn)(void *),
+                                     void *arg, suspenders_qos_t qos);
+suspenders_cr_t *suspenders_spawn_local(void (*fn)(void *), void *arg,
+                                        suspenders_qos_t qos);
 void suspenders_yield(void);
 void suspenders_suspend(void);               /* parked until resume */
 void suspenders_resume(suspenders_cr_t *cr);
@@ -369,6 +405,8 @@ suspenders_hose_t h;
 suspenders_hose_init(&h, &buf);
 suspenders_hose_dial(&h, "tcp://127.0.0.1:8080");   /* listen / accept likewise */
 ssize_t n = suspenders_hose_read(&h, dst, len);     /* write, readv, writev */
+/* When managing a retryable immutable TCP/Unix wire lease: */
+ssize_t sent = suspenders_hose_write_some_dl(&h, src, len, deadline_ns);
 suspenders_hose_close(&h);
 ```
 

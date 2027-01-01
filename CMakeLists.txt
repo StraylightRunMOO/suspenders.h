@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libsuspenders VERSION 1.3.0 LANGUAGES C CXX)
+project(libsuspenders VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -183,6 +183,14 @@ if(NOT EMSCRIPTEN AND NOT WIN32)
     add_test(NAME suspenders_duplex_poll COMMAND suspenders-duplex-poll)
     add_suspenders_executable(suspenders-duplex tests/test_duplex_io.c)
     add_test(NAME suspenders_duplex COMMAND suspenders-duplex)
+    add_suspenders_executable(suspenders-affinity-poll tests/test_transport_affinity.c)
+    target_compile_definitions(suspenders-affinity-poll PRIVATE SUSPENDERS_FORCE_POLL)
+    add_test(NAME suspenders_transport_affinity_poll COMMAND suspenders-affinity-poll)
+    add_suspenders_executable(suspenders-affinity tests/test_transport_affinity.c)
+    add_test(NAME suspenders_transport_affinity COMMAND suspenders-affinity)
+    set_tests_properties(suspenders_transport_affinity_poll suspenders_transport_affinity
+                         PROPERTIES TIMEOUT 45)
+
 endif()
 
 # Benchmarks

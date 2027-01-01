@@ -6,9 +6,9 @@
  * Version
  * ============================================================================ */
 #define SUSPENDERS_VERSION_MAJOR 1
-#define SUSPENDERS_VERSION_MINOR 3
+#define SUSPENDERS_VERSION_MINOR 4
 #define SUSPENDERS_VERSION_PATCH 0
-#define SUSPENDERS_VERSION "1.3.0"
+#define SUSPENDERS_VERSION "1.4.0"
 #define SUSPENDERS_VERSION_NUMBER \
     (SUSPENDERS_VERSION_MAJOR * 10000 + SUSPENDERS_VERSION_MINOR * 100 + SUSPENDERS_VERSION_PATCH)
 
@@ -573,6 +573,9 @@ typedef struct suspenders_transport_ops {
     ssize_t (*recvfrom)(suspenders_hose_t *h, void *dest, size_t len, struct sockaddr *addr, socklen_t *addrlen);
     ssize_t (*sendto)(suspenders_hose_t *h, const void *src, size_t len, const struct sockaddr *addr, socklen_t addrlen);
     void (*close)(suspenders_hose_t *h);
+    /* Optional: one progress-reporting write, never hide an accepted prefix
+     * behind an error. NULL means the transport does not support it. */
+    ssize_t (*write_some)(suspenders_hose_t *h, const void *src, size_t len);
 } suspenders_transport_ops_t;
 
 #ifdef __cplusplus
@@ -662,6 +665,25 @@ void suspenders_shutdown(void);
  * reverts when the coroutine next completes a wait). */
 suspenders_cr_t* suspenders_spawn(void (*func)(void*), void *arg, suspenders_qos_t qos);
 suspenders_cr_t* suspenders_go(void (*func)(void*), void *arg);  /* spawn at NORMAL */
+
+/* Explicit first-run affinity. Worker indices are runtime-local [0, count);
+ * 0 is the init/run thread. spawn_on may be called by a worker or a foreign
+ * thread; spawn_local requires a worker thread (including worker 0).
+ * The child never migrates, even after waits/yields. No caller-owned arg
+ * storage is copied: keep it alive until the child is finished. Returned
+ * coroutine pointers are borrowed, just like spawn; synchronize lifetime
+ * before using them from another thread. NULL + suspenders_errno on
+ * failure (INVAL invalid index, NOTINIT no runtime, PERM non-worker local
+ * spawn, NOMEM allocation failure). As with spawn, coordinate submissions
+ * with shutdown; indices become invalid when the runtime is shut down. */
+suspenders_cr_t* suspenders_spawn_on(unsigned worker_index,
+    void (*func)(void*), void *arg, suspenders_qos_t qos);
+suspenders_cr_t* suspenders_spawn_local(void (*func)(void*), void *arg,
+    suspenders_qos_t qos);
+/* Worker count (0 before init/after shutdown) and current worker index
+ * (-1 outside a runtime worker). No CPU-affinity or migration semantics. */
+unsigned suspenders_worker_count(void);
+int suspenders_worker_index(void);
 void suspenders_yield(void);
 void suspenders_suspend(void);
 void suspenders_resume(suspenders_cr_t *cr);
@@ -808,6 +830,9 @@ int suspenders_select_dl(suspenders_chan_op_t *ops, int n, uint64_t deadline_ns)
 void  suspenders_hose_init(suspenders_hose_t *d, struct buf *b);
 bool  suspenders_hose_dial(suspenders_hose_t *d, const char *uri);
 bool  suspenders_hose_dial_dl(suspenders_hose_t *d, const char *uri, uint64_t deadline_ns);
+/* TCP/UDP listen on a numeric IPv4 address; 0.0.0.0 or * explicitly
+ * selects all interfaces. Port 0 selects an ephemeral port. Invalid
+ * address/port is rejected; no DNS lookup or implicit wildcard fallback. */
 bool  suspenders_hose_listen(suspenders_hose_t *d, const char *uri);
 bool  suspenders_hose_accept(suspenders_hose_t *d, suspenders_hose_t *client);
 bool  suspenders_hose_accept_dl(suspenders_hose_t *d, suspenders_hose_t *client, uint64_t deadline_ns);
@@ -815,6 +840,17 @@ ssize_t suspenders_hose_read(suspenders_hose_t *d, void *dest, size_t len);
 ssize_t suspenders_hose_read_dl(suspenders_hose_t *d, void *dest, size_t len, uint64_t deadline_ns);
 ssize_t suspenders_hose_write(suspenders_hose_t *d, const void *src, size_t len);
 ssize_t suspenders_hose_write_dl(suspenders_hose_t *d, const void *src, size_t len, uint64_t deadline_ns);
+/* TCP/Unix stream (or opt-in transport) write progress. Returns the exact
+ * accepted prefix (1..len), 0 for len==0, or -1 with suspenders_errno
+ * (no bytes accepted by this call). The call may park before progress,
+ * but never loops to fill the request after progress. The borrowed source
+ * must remain valid/unchanged until return; no alignment requirement.
+ * _dl scopes the absolute deadline without changing other coroutines'
+ * deadlines. Unsupported transport: NOTFOUND. Same-writer ownership rules
+ * as write. Existing write/write_dl retain their write-all behavior and
+ * may return -1 after a positive prefix; do not retry uncertain writes. */
+ssize_t suspenders_hose_write_some(suspenders_hose_t *d, const void *src, size_t len);
+ssize_t suspenders_hose_write_some_dl(suspenders_hose_t *d, const void *src, size_t len, uint64_t deadline_ns);
 ssize_t suspenders_hose_readv(suspenders_hose_t *d, const struct iovec *iov, int iovcnt);
 ssize_t suspenders_hose_writev(suspenders_hose_t *d, const struct iovec *iov, int iovcnt);
 ssize_t suspenders_hose_recvfrom(suspenders_hose_t *d, void *dest, size_t len, struct sockaddr *addr, socklen_t *addrlen);
@@ -874,6 +910,7 @@ void  suspenders_hose_close(suspenders_hose_t *d);
 
 #ifndef SUSPENDERS_PLATFORM_WINDOWS
     #include <pthread.h>
+    #include <sched.h>
 #endif
 #if SUSPENDERS_PLATFORM_LINUX
     #include <sys/eventfd.h>
@@ -950,13 +987,15 @@ static SUSPENDERS_TLS struct suspenders_backend_s *suspenders_backend = NULL;
  * WORKERS - one scheduler thread each. A coroutine pins to the worker that
  * first runs it (taken from the global injector); after that, every
  * cross-worker wake goes through the pinned worker's MPSC inbox (Treiber
- * stack riding on cr->next, deduped by cr->wake_inflight) plus an eventfd
+ * stack riding on cr->inbox_next, deduped by cr->wake_inflight) plus an eventfd
  * kick when the worker is parked in its backend wait. The eventfd stays
  * readable until drained, so a signal that races the park is never lost.
  * ============================================================================ */
 typedef struct suspenders_worker_s {
     SUSPENDERS_ALIGNAS(SUSPENDERS_CACHELINE)
-    suspenders_atomic_uintptr_t inbox;   /* MPSC stack of suspenders_cr_t* */
+    suspenders_atomic_uintptr_t inbox;   /* MPSC wake stack of suspenders_cr_t* */
+    suspenders_atomic_uintptr_t admission; /* MPSC fresh targeted coroutines */
+    suspenders_atomic_int started;      /* helper startup status: 0 pending, 1 ready, -1 failed */
     suspenders_atomic_int parked;        /* 1 while blocked in backend wait */
     int  index;
     suspenders_sock_t wake_rd;           /* eventfd (rd == wr) or pipe */
@@ -1763,7 +1802,8 @@ void suspenders_suspend(void) {
 void suspenders_resume(suspenders_cr_t *cr) {
     if (SUSPENDERS_UNLIKELY(!cr)) return;
     suspenders_worker_t *w = s_cr_worker(cr);
-    if (SUSPENDERS_UNLIKELY(w && w != s_worker)) {
+    if (!w) return; /* fresh admission is READY; never wake on a foreign queue */
+    if (SUSPENDERS_UNLIKELY(w != s_worker)) {
         /* Pinned to another worker: route through its inbox. The owner
          * discards the wake if the cr turns out not to be suspended. */
         s_inbox_wake(cr);
@@ -1833,7 +1873,10 @@ int suspenders_cancel(suspenders_cr_t *cr) {
     }
     suspenders_atomic_store(cr->cancel_requested, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
     suspenders_worker_t *w = s_cr_worker(cr);
-    if (SUSPENDERS_UNLIKELY(w && w != s_worker)) {
+    /* The first-run pin pairs with the cancel flag. No owner fields may
+     * be inspected while a fresh coroutine is awaiting admission. */
+    if (!w) return SUSPENDERS_OK;
+    if (SUSPENDERS_UNLIKELY(w != s_worker)) {
         /* Deliver on the owning worker (inbox consumer re-runs this logic
          * locally): a foreign s_waiter_wake could read a stale wait_lock
          * while the target re-parks, and I/O delivery touches the owner's
@@ -1964,12 +2007,41 @@ int suspenders_deadline(uint64_t deadline_ns) {
     return SUSPENDERS_OK;
 }
 
+/* Only the admitting worker links a fresh coroutine into its live list.
+ * The seq_cst pin and flag load pair with cancellation before first run. */
+static void s_pin_fresh(suspenders_cr_t *cr) {
+    suspenders_atomic_store(cr->worker, (uintptr_t)s_worker,
+                            SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+    s_live_link(cr);
+    if (SUSPENDERS_UNLIKELY(suspenders_atomic_load(cr->cancel_requested,
+                                    SUSPENDERS_MEMORY_ORDER_SEQ_CST) != 0)) {
+        cr->pending_wake = 1;
+    }
+}
+
+/* The target's fresh-admission stack uses next, never inbox_next. Its
+ * members remain unpinned until the owner drains it (the same cancellation
+ * handshake as the injector). No producer touches cr after publication. */
+#if !defined(SUSPENDERS_PLATFORM_WASM)
+static void s_admission_push(suspenders_worker_t *target, suspenders_cr_t *cr) {
+    uintptr_t head;
+    do {
+        head = suspenders_atomic_load(target->admission, SUSPENDERS_MEMORY_ORDER_RELAXED);
+        cr->next = (suspenders_cr_t*)head;
+    } while (!suspenders_atomic_compare_exchange_weak(target->admission, head, (uintptr_t)cr,
+                                     SUSPENDERS_MEMORY_ORDER_SEQ_CST,
+                                     SUSPENDERS_MEMORY_ORDER_RELAXED));
+    s_worker_signal(target);
+}
+#endif
+
 static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
-                                     suspenders_qos_t qos, bool daemon) {
+                                     suspenders_qos_t qos, bool daemon,
+                                     bool targeted, unsigned worker_index) {
 #if defined(SUSPENDERS_PLATFORM_WASM)
     /* wasm32 cannot swap a C call stack. Drive work with suspenders_pump
      * from the JS host; stackful hoses/channels come later via JSPI. */
-    (void)func; (void)arg; (void)qos; (void)daemon;
+    (void)func; (void)arg; (void)qos; (void)daemon; (void)targeted; (void)worker_index;
     suspenders_errno = SUSPENDERS_PERM;
     return NULL;
 #else
@@ -1978,10 +2050,11 @@ static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
         suspenders_errno = SUSPENDERS_NOTINIT;
         return NULL;
     }
-    if (SUSPENDERS_UNLIKELY(!func)) {
+    if (SUSPENDERS_UNLIKELY(!func || (targeted && worker_index >= s_num_workers))) {
         suspenders_errno = SUSPENDERS_INVAL;
         return NULL;
     }
+    suspenders_worker_t *target = targeted ? &s_workers[worker_index] : NULL;
 
     s_main_cr_get();
 
@@ -2028,7 +2101,9 @@ static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
         suspenders_atomic_fetch_add(active_coroutines, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
     }
 
-    if (s_num_workers > 1 || SUSPENDERS_UNLIKELY(!s_worker)) {
+    if (target && target != s_worker) {
+        s_admission_push(target, cr);
+    } else if (!target && (s_num_workers > 1 || SUSPENDERS_UNLIKELY(!s_worker))) {
         /* Fresh spawns go to the global injector; the coroutine pins to
          * whichever worker takes it first. (Also the path for spawns from
          * foreign threads, which have no local ready queue.) */
@@ -2048,9 +2123,7 @@ static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
             }
         }
     } else {
-        suspenders_atomic_store(cr->worker, (uintptr_t)s_worker,
-                                SUSPENDERS_MEMORY_ORDER_SEQ_CST);
-        s_live_link(cr);
+        s_pin_fresh(cr);
         suspenders_ready_enqueue(cr);
     }
 
@@ -2059,11 +2132,39 @@ static suspenders_cr_t* s_spawn_impl(void (*func)(void*), void *arg,
 }
 
 suspenders_cr_t* suspenders_spawn(void (*func)(void*), void *arg, suspenders_qos_t qos) {
-    return s_spawn_impl(func, arg, qos, false);
+    return s_spawn_impl(func, arg, qos, false, false, 0);
 }
 
 suspenders_cr_t* suspenders_go(void (*func)(void*), void *arg) {
-    return s_spawn_impl(func, arg, SUSPENDERS_QOS_NORMAL, false);
+    return s_spawn_impl(func, arg, SUSPENDERS_QOS_NORMAL, false, false, 0);
+}
+
+unsigned suspenders_worker_count(void) {
+    return suspenders_atomic_load(s_runtime_up, SUSPENDERS_MEMORY_ORDER_ACQUIRE)
+        ? s_num_workers : 0;
+}
+
+int suspenders_worker_index(void) {
+    return s_worker && suspenders_atomic_load(s_runtime_up, SUSPENDERS_MEMORY_ORDER_ACQUIRE)
+        ? s_worker->index : -1;
+}
+
+suspenders_cr_t* suspenders_spawn_on(unsigned worker_index,
+    void (*func)(void*), void *arg, suspenders_qos_t qos) {
+    return s_spawn_impl(func, arg, qos, false, true, worker_index);
+}
+
+suspenders_cr_t* suspenders_spawn_local(void (*func)(void*), void *arg,
+    suspenders_qos_t qos) {
+    if (!suspenders_atomic_load(s_runtime_up, SUSPENDERS_MEMORY_ORDER_ACQUIRE)) {
+        suspenders_errno = SUSPENDERS_NOTINIT;
+        return NULL;
+    }
+    if (!s_worker) {
+        suspenders_errno = SUSPENDERS_PERM;
+        return NULL;
+    }
+    return s_spawn_impl(func, arg, qos, false, true, (unsigned)s_worker->index);
 }
 
 /* ============================================================================
@@ -3066,13 +3167,13 @@ static void s_iou_cancel(void *io_op) {
 /* Arm (or re-arm) the one-shot readability poll on this worker's wake fd.
  * Its CQE carries the worker's sentinel op (op->cr == NULL). Eager-submit so
  * the arm is visible even if the worker stays busy before the next wait. */
-static void s_iou_arm_wake(suspenders_worker_t *w) {
-    if (!w || w->wake_rd < 0 || !w->wake_op) return;
+static bool s_iou_arm_wake(suspenders_worker_t *w) {
+    if (!w || w->wake_rd < 0 || !w->wake_op) return false;
     struct io_uring_sqe *sqe = s_iou_get_sqe();
-    if (SUSPENDERS_UNLIKELY(!sqe)) return;
+    if (SUSPENDERS_UNLIKELY(!sqe)) return false;
     io_uring_prep_poll_add(sqe, (int)w->wake_rd, POLLIN);
     io_uring_sqe_set_data(sqe, w->wake_op);
-    io_uring_submit(&suspenders_backend->ring);
+    return io_uring_submit(&suspenders_backend->ring) > 0;
 }
 
 /* Prep + park for one completion-mode op. Callers guarantee a real coroutine
@@ -3615,6 +3716,11 @@ static int s_io_wait_ready(suspenders_sock_t fd, uint32_t events) {
         t.cb = s_io_timeout_cb;
         t.arg = cr;
         armed = s_timer_arm(&t);
+        if (!armed) {
+            s_backend_unregister(suspenders_backend, fd, events, cr);
+            suspenders_errno = SUSPENDERS_NOMEM;
+            return -1;
+        }
     }
     suspenders_suspend();
     if (armed) s_timer_disarm(&t);
@@ -3664,7 +3770,7 @@ static ssize_t s_io_send(suspenders_sock_t fd, const void *buf, size_t len) {
             suspenders_errno = SUSPENDERS_ERROR;
             return -1;
         }
-        if (s_io_wait_ready(fd, POLLOUT) != 0) return -1;
+        if (s_io_wait_ready(fd, POLLOUT) != 0 || s_io_pre() != 0) return -1;
     }
 }
 
@@ -3846,7 +3952,22 @@ static bool suspenders_hose_parse_uri(const char *uri, suspenders_hose_t *d, cha
             if (d->protocol == SUSPENDERS_HOSE_PROTO_TCP ||
                 d->protocol == SUSPENDERS_HOSE_PROTO_UDP ||
                 d->protocol == SUSPENDERS_HOSE_PROTO_QUIC) {
-                return sscanf(uri + len, "%255[^:]:%d", host, port) == 2;
+                const char *start = uri + len;
+                const char *colon = strchr(start, ':');
+                if (!colon || colon == start || (size_t)(colon - start) >= 256 ||
+                    !colon[1]) return false;
+                unsigned value = 0;
+                for (const char *p = colon + 1; *p; ++p) {
+                    if (*p < '0' || *p > '9') return false;
+                    unsigned digit = (unsigned)(*p - '0');
+                    if (value > (65535u - digit) / 10u) return false;
+                    value = value * 10u + digit;
+                }
+                size_t n = (size_t)(colon - start);
+                memcpy(host, start, n);
+                host[n] = '\0';
+                *port = (int)value;
+                return true;
             } else if (d->protocol == SUSPENDERS_HOSE_PROTO_UNIX || d->protocol == SUSPENDERS_HOSE_PROTO_PIPE || d->protocol == SUSPENDERS_HOSE_PROTO_TTY) {
                 strncpy(host, uri + len, 256);
                 host[255] = '\0';
@@ -3894,6 +4015,22 @@ static ssize_t s_stream_write(suspenders_hose_t *h, const void *src, size_t len)
         written += (size_t)n;
     }
     return (ssize_t)written;
+}
+
+static ssize_t s_stream_write_some(suspenders_hose_t *h, const void *src, size_t len) {
+    if (!(h->roles & SUSPENDERS_HOSE_ROLE_WRITER) || h->fd == SUSPENDERS_INVALID_SOCK) {
+        suspenders_errno = SUSPENDERS_INVAL;
+        return -1;
+    }
+    if (!len) return 0;
+    /* CQE result and Windows send length are signed int; cap each op. */
+    if (len > (size_t)INT_MAX) len = (size_t)INT_MAX;
+    ssize_t n = s_io_send(h->fd, src, len);
+    if (n == 0) {
+        suspenders_errno = SUSPENDERS_CLOSED;
+        return -1;
+    }
+    return n;
 }
 
 static ssize_t s_stream_readv(suspenders_hose_t *h, const struct iovec *iov, int iovcnt) {
@@ -3945,8 +4082,21 @@ static bool tcp_dial(suspenders_hose_t *h, const char *host, int port) {
     return true;
 }
 
+static bool s_ipv4_listen_addr(const char *host, int port, struct sockaddr_in *addr) {
+    memset(addr, 0, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons((uint16_t)port);
+    if (strcmp(host, "*") == 0) addr->sin_addr.s_addr = htonl(INADDR_ANY);
+    else if (inet_pton(AF_INET, host, &addr->sin_addr) != 1) {
+        suspenders_errno = SUSPENDERS_INVAL;
+        return false;
+    }
+    return true;
+}
+
 static bool tcp_listen(suspenders_hose_t *h, const char *host, int port) {
-    (void)host;
+    struct sockaddr_in addr;
+    if (!s_ipv4_listen_addr(host, port, &addr)) return false;
     h->fd = suspenders_socket(AF_INET, SOCK_STREAM, 0);
     if (h->fd == SUSPENDERS_INVALID_SOCK) return false;
     if (!suspenders_set_nonblocking(h->fd)) {
@@ -3962,12 +4112,8 @@ static bool tcp_listen(suspenders_hose_t *h, const char *host, int port) {
     setsockopt(h->fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 #endif
 
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
     if (bind(h->fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        suspenders_errno = SUSPENDERS_ERROR;
         suspenders_close_socket(h->fd);
         h->fd = SUSPENDERS_INVALID_SOCK;
         return false;
@@ -3993,6 +4139,7 @@ static const suspenders_transport_ops_t tcp_transport_ops = {
     .recvfrom = NULL,
     .sendto = NULL,
     .close = s_sock_close,
+    .write_some = s_stream_write_some,
 };
 
 /* ============================================================================
@@ -4024,7 +4171,8 @@ static bool udp_dial(suspenders_hose_t *h, const char *host, int port) {
 }
 
 static bool udp_listen(suspenders_hose_t *h, const char *host, int port) {
-    (void)host;
+    struct sockaddr_in addr;
+    if (!s_ipv4_listen_addr(host, port, &addr)) return false;
     h->fd = suspenders_socket(AF_INET, SOCK_DGRAM, 0);
     if (h->fd == SUSPENDERS_INVALID_SOCK) return false;
     if (!suspenders_set_nonblocking(h->fd)) {
@@ -4033,12 +4181,8 @@ static bool udp_listen(suspenders_hose_t *h, const char *host, int port) {
         return false;
     }
 
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
     if (bind(h->fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        suspenders_errno = SUSPENDERS_ERROR;
         suspenders_close_socket(h->fd);
         h->fd = SUSPENDERS_INVALID_SOCK;
         return false;
@@ -4080,6 +4224,7 @@ static const suspenders_transport_ops_t udp_transport_ops = {
     .recvfrom = udp_recvfrom,
     .sendto = udp_sendto,
     .close = s_sock_close,
+    .write_some = NULL,
 };
 
 /* ============================================================================
@@ -4151,6 +4296,7 @@ static const suspenders_transport_ops_t unix_transport_ops = {
     .recvfrom = NULL,
     .sendto = NULL,
     .close = s_sock_close,
+    .write_some = s_stream_write_some,
 };
 
 #endif /* !Windows */
@@ -4186,6 +4332,7 @@ static const suspenders_transport_ops_t tty_transport_ops = {
     .recvfrom = NULL,
     .sendto = NULL,
     .close = tty_close,
+    .write_some = NULL,
 };
 
 /* ============================================================================
@@ -4201,7 +4348,10 @@ bool suspenders_hose_dial(suspenders_hose_t *d, const char *uri) {
     char host[256] = {0};
     int port = 0;
     const char *scheme = NULL;
-    if (!suspenders_hose_parse_uri(uri, d, host, &port, &scheme)) return false;
+    if (!d || !uri || !suspenders_hose_parse_uri(uri, d, host, &port, &scheme)) {
+        suspenders_errno = SUSPENDERS_INVAL;
+        return false;
+    }
 
     const suspenders_transport_ops_t *ops = suspenders_transport_find(scheme);
     if (!ops || !ops->dial) return false;
@@ -4214,7 +4364,10 @@ bool suspenders_hose_listen(suspenders_hose_t *d, const char *uri) {
     char host[256] = {0};
     int port = 0;
     const char *scheme = NULL;
-    if (!suspenders_hose_parse_uri(uri, d, host, &port, &scheme)) return false;
+    if (!d || !uri || !suspenders_hose_parse_uri(uri, d, host, &port, &scheme)) {
+        suspenders_errno = SUSPENDERS_INVAL;
+        return false;
+    }
 
     const suspenders_transport_ops_t *ops = suspenders_transport_find(scheme);
     if (!ops || !ops->listen) return false;
@@ -4236,6 +4389,18 @@ ssize_t suspenders_hose_read(suspenders_hose_t *d, void *dest, size_t len) {
 ssize_t suspenders_hose_write(suspenders_hose_t *d, const void *src, size_t len) {
     if (!d->transport || !d->transport->write) return -1;
     return d->transport->write(d, src, len);
+}
+
+ssize_t suspenders_hose_write_some(suspenders_hose_t *d, const void *src, size_t len) {
+    if (!d || (!src && len)) {
+        suspenders_errno = SUSPENDERS_INVAL;
+        return -1;
+    }
+    if (!d->transport || !d->transport->write_some) {
+        suspenders_errno = SUSPENDERS_NOTFOUND;
+        return -1;
+    }
+    return d->transport->write_some(d, src, len);
 }
 
 ssize_t suspenders_hose_readv(suspenders_hose_t *d, const struct iovec *iov, int iovcnt) {
@@ -4349,6 +4514,14 @@ ssize_t suspenders_hose_write_dl(suspenders_hose_t *d, const void *src, size_t l
     uint64_t saved = s_io_deadline_ns;
     s_io_deadline_ns = deadline_ns;
     ssize_t n = suspenders_hose_write(d, src, len);
+    s_io_deadline_ns = saved;
+    return n;
+}
+
+ssize_t suspenders_hose_write_some_dl(suspenders_hose_t *d, const void *src, size_t len, uint64_t deadline_ns) {
+    uint64_t saved = s_io_deadline_ns;
+    s_io_deadline_ns = deadline_ns;
+    ssize_t n = suspenders_hose_write_some(d, src, len);
     s_io_deadline_ns = saved;
     return n;
 }
@@ -4769,7 +4942,7 @@ suspenders_queue_t* suspenders_queue_create(const char *label,
     suspenders_waitgroup_add(&q->drain_wg, (int)concurrency);
     unsigned spawned = 0;
     for (unsigned i = 0; i < concurrency; i++) {
-        if (s_spawn_impl(s_queue_drainer, q, (suspenders_qos_t)q->qos, true)) {
+        if (s_spawn_impl(s_queue_drainer, q, (suspenders_qos_t)q->qos, true, false, 0)) {
             spawned++;
         } else {
             suspenders_waitgroup_done(&q->drain_wg);
@@ -4897,7 +5070,7 @@ int suspenders_queue_after(suspenders_queue_t *q, uint64_t delay_ns,
     a->delay_ns = delay_ns;
     a->heap = heap;
     if (SUSPENDERS_UNLIKELY(!s_spawn_impl(s_queue_after_cr, a,
-                                          (suspenders_qos_t)q->qos, false))) {
+                                          (suspenders_qos_t)q->qos, false, false, 0))) {
         memento_thread_heap_free(heap, a, sizeof(*a));
         return suspenders_errno;
     }
@@ -5052,19 +5225,29 @@ static suspenders_cr_t* s_injector_take(void) {
     }
     suspenders_ticket_unlock(&s_injector_lock);
     if (cr) {
-        suspenders_atomic_store(cr->worker, (uintptr_t)s_worker,   /* pin: all
-                                future wakes come here */
-                                SUSPENDERS_MEMORY_ORDER_SEQ_CST);
-        s_live_link(cr);
-        /* A cancel that raced ahead of the first run had no worker to
-         * deliver to; carry it as a pending wake so the first switch-out
-         * (even a bare suspend) delivers it. */
-        if (SUSPENDERS_UNLIKELY(suspenders_atomic_load(cr->cancel_requested,
-                                    SUSPENDERS_MEMORY_ORDER_SEQ_CST) != 0)) {
-            cr->pending_wake = 1;
-        }
+        s_pin_fresh(cr);
     }
     return cr;
+}
+
+/* Admit targeted spawns before choosing ready work. Reverse the detached
+ * stack to recover publication order within each QoS. */
+static void s_admission_drain(void) {
+    suspenders_cr_t *list = (suspenders_cr_t*)suspenders_atomic_exchange(
+        s_worker->admission, 0, SUSPENDERS_MEMORY_ORDER_ACQUIRE);
+    suspenders_cr_t *rev = NULL;
+    while (list) {
+        suspenders_cr_t *next = list->next;
+        list->next = rev;
+        rev = list;
+        list = next;
+    }
+    while (rev) {
+        suspenders_cr_t *cr = rev;
+        rev = rev->next;
+        s_pin_fresh(cr);
+        suspenders_ready_enqueue(cr);
+    }
 }
 
 /* Deliver one inbox wake on the owning worker. A pending cancel re-runs the
@@ -5123,6 +5306,7 @@ static void s_inbox_drain(void) {
 static bool s_run_complete(void) {
     return suspenders_ready_queue_empty() &&
            suspenders_atomic_load(s_worker->inbox, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
+           suspenders_atomic_load(s_worker->admission, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
            suspenders_atomic_load(s_injector_count, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
            suspenders_atomic_load(active_coroutines, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
            suspenders_atomic_load(s_queue_work, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
@@ -5142,6 +5326,9 @@ static int s_worker_step(bool is_run_caller, int timeout_ms) {
 
     if (suspenders_atomic_load(w->inbox, SUSPENDERS_MEMORY_ORDER_RELAXED)) {
         s_inbox_drain();
+    }
+    if (suspenders_atomic_load(w->admission, SUSPENDERS_MEMORY_ORDER_RELAXED)) {
+        s_admission_drain();
     }
 
     suspenders_cr_t *cr = suspenders_ready_dequeue();
@@ -5195,6 +5382,7 @@ static int s_worker_step(bool is_run_caller, int timeout_ms) {
      * parked==1 and writes the eventfd, or we see its work here. */
     suspenders_atomic_store(w->parked, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
     if (suspenders_atomic_load(w->inbox, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
+        suspenders_atomic_load(w->admission, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
         suspenders_atomic_load(s_injector_count, SUSPENDERS_MEMORY_ORDER_SEQ_CST) == 0 &&
         !suspenders_atomic_load(s_stop, SUSPENDERS_MEMORY_ORDER_SEQ_CST) &&
         !(is_run_caller && s_run_complete())) {
@@ -5228,17 +5416,15 @@ static void s_worker_loop(bool is_run_caller) {
 }
 
 /* Register this worker's wake fd with its (thread-local) backend. */
-static void s_worker_register_wake(suspenders_worker_t *w) {
+static bool s_worker_register_wake(suspenders_worker_t *w) {
 #if SUSPENDERS_HAS_IOURING
-    if (s_backend_is_iouring()) {
-        s_iou_arm_wake(w);
-        return;
-    }
+    if (s_backend_is_iouring()) return s_iou_arm_wake(w);
 #endif
 #if !defined(SUSPENDERS_PLATFORM_WINDOWS) && !defined(SUSPENDERS_PLATFORM_WASM)
-    s_backend_register(suspenders_backend, w->wake_rd, POLLIN, NULL);
+    return s_backend_register(suspenders_backend, w->wake_rd, POLLIN, NULL) == 0;
 #else
     (void)w;
+    return true;
 #endif
 }
 
@@ -5257,9 +5443,15 @@ static void* s_worker_thread_main(void *arg) {
     }
 #endif
 
-    if (SUSPENDERS_UNLIKELY(!memento_thread_heap_get())) return NULL;
+    if (SUSPENDERS_UNLIKELY(!memento_thread_heap_get())) {
+        suspenders_atomic_store(w->started, -1, SUSPENDERS_MEMORY_ORDER_RELEASE);
+        return NULL;
+    }
     suspenders_backend = s_backend_create(s_queue_hint);
-    if (SUSPENDERS_UNLIKELY(!suspenders_backend)) return NULL;
+    if (SUSPENDERS_UNLIKELY(!suspenders_backend)) {
+        suspenders_atomic_store(w->started, -1, SUSPENDERS_MEMORY_ORDER_RELEASE);
+        return NULL;
+    }
 
 #if SUSPENDERS_HAS_IOURING
     if (suspenders_backend->type == SUSPENDERS_BE_IOURING) {
@@ -5268,12 +5460,19 @@ static void* s_worker_thread_main(void *arg) {
         w->wake_op = &s_wake_op_tls;
     }
 #endif
-    s_worker_register_wake(w);
+    if (!s_worker_register_wake(w)) {
+        s_backend_destroy(suspenders_backend);
+        suspenders_backend = NULL;
+        suspenders_atomic_store(w->started, -1, SUSPENDERS_MEMORY_ORDER_RELEASE);
+        return NULL;
+    }
 
     s_main_cr_get();
     suspenders_running = suspenders_main_cr;
     suspenders_main_cr->state = SUSPENDERS_STATE_RUNNING;
     suspenders_initialized = 1;
+    /* Publish readiness before init exposes this worker as a valid target. */
+    suspenders_atomic_store(w->started, 1, SUSPENDERS_MEMORY_ORDER_RELEASE);
 
     s_worker_loop(false);
 
@@ -5367,6 +5566,8 @@ int suspenders_init(unsigned num_workers, unsigned queue_hint) {
         suspenders_worker_t *w = &s_workers[i];
         w->index = (int)i;
         suspenders_atomic_init(w->inbox, 0);
+        suspenders_atomic_init(w->admission, 0);
+        suspenders_atomic_init(w->started, 0);
         suspenders_atomic_init(w->parked, 0);
         if (!s_wake_fd_create(w)) {
             for (unsigned j = 0; j < i; j++) s_wake_fd_destroy(&s_workers[j]);
@@ -5392,37 +5593,52 @@ int suspenders_init(unsigned num_workers, unsigned queue_hint) {
         s_workers[0].wake_op = &s_wake_op_w0;
     }
 #endif
-    s_worker_register_wake(&s_workers[0]);
+    bool ready = s_worker_register_wake(&s_workers[0]);
+    suspenders_atomic_store(s_workers[0].started, ready ? 1 : -1,
+                            SUSPENDERS_MEMORY_ORDER_RELEASE);
 
 #ifndef SUSPENDERS_PLATFORM_WINDOWS
-    for (unsigned i = 1; i < num_workers; i++) {
+    unsigned started_helpers = 0;
+    for (unsigned i = 1; ready && i < num_workers; i++) {
         if (pthread_create(&s_workers[i].thread, NULL,
                            s_worker_thread_main, &s_workers[i]) != 0) {
-            /* Roll back: stop the helpers we did start. */
-            suspenders_atomic_store(s_stop, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
-            for (unsigned j = 1; j < i; j++) {
-                uint64_t one = 1;
-                ssize_t r = write(s_workers[j].wake_wr, &one, sizeof(one));
-                (void)r;
-                pthread_join(s_workers[j].thread, NULL);
-            }
-            for (unsigned j = 0; j < num_workers; j++) s_wake_fd_destroy(&s_workers[j]);
-            #ifdef SUSPENDERS_PLATFORM_WINDOWS
-            _aligned_free(s_workers);
-            #else
-            free(s_workers);
-            #endif
-            s_workers = NULL;
-            s_num_workers = 0;
-            s_worker = NULL;
-            s_backend_destroy(suspenders_backend);
-            suspenders_backend = NULL;
-            suspenders_atomic_store(s_stop, 0, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
-            suspenders_errno = SUSPENDERS_ERROR;
-            return SUSPENDERS_ERROR;
+            ready = false;
+            break;
         }
+        ++started_helpers;
+    }
+    /* Do not report successful init until every affinity destination has
+     * actually allocated its backend and registered its wake source. */
+    for (unsigned i = 1; ready && i <= started_helpers; i++) {
+        int status;
+        while ((status = suspenders_atomic_load(s_workers[i].started,
+                              SUSPENDERS_MEMORY_ORDER_ACQUIRE)) == 0) {
+            sched_yield();
+        }
+        if (status < 0) ready = false;
     }
 #endif
+    if (!ready) {
+        suspenders_atomic_store(s_stop, 1, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+#ifndef SUSPENDERS_PLATFORM_WINDOWS
+        for (unsigned j = 1; j <= started_helpers; j++) s_worker_kick(&s_workers[j]);
+        for (unsigned j = 1; j <= started_helpers; j++) pthread_join(s_workers[j].thread, NULL);
+#endif
+        for (unsigned j = 0; j < num_workers; j++) s_wake_fd_destroy(&s_workers[j]);
+#ifdef SUSPENDERS_PLATFORM_WINDOWS
+        _aligned_free(s_workers);
+#else
+        free(s_workers);
+#endif
+        s_workers = NULL;
+        s_num_workers = 0;
+        s_worker = NULL;
+        s_backend_destroy(suspenders_backend);
+        suspenders_backend = NULL;
+        suspenders_atomic_store(s_stop, 0, SUSPENDERS_MEMORY_ORDER_SEQ_CST);
+        suspenders_errno = SUSPENDERS_ERROR;
+        return SUSPENDERS_ERROR;
+    }
 
     suspenders_initialized = 1;
     suspenders_atomic_store(s_runtime_up, 1, SUSPENDERS_MEMORY_ORDER_RELEASE);
@@ -5503,6 +5719,18 @@ void suspenders_shutdown(void) {
         pthread_join(s_workers[i].thread, NULL);
     }
 #endif
+
+    /* No producers or helper consumers remain. Reclaim targeted
+     * admissions never taken by their owner (shutdown without run/stop). */
+    for (unsigned i = 0; i < s_num_workers; i++) {
+        suspenders_cr_t *cr = (suspenders_cr_t*)suspenders_atomic_exchange(
+            s_workers[i].admission, 0, SUSPENDERS_MEMORY_ORDER_ACQUIRE);
+        while (cr) {
+            suspenders_cr_t *next = cr->next;
+            s_cr_arena_destroy(cr);
+            cr = next;
+        }
+    }
 
     /* Coroutines that never ran (still in the injector) are reclaimed here. */
     for (int q = 0; q < SUSPENDERS_QOS_COUNT; q++) {
