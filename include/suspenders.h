@@ -1296,7 +1296,9 @@ __asm__(
     "_suspenders_asm_entry:\n"
 #endif
     "  movq %r13, %rdi\n"
-    "  jmpq *%r12\n"
+    "  call *%r12\n"
+    "  call *%r14\n"
+    "  ud2\n"
 #ifndef __MACH__
     ".size _suspenders_asm_entry, .-_suspenders_asm_entry\n"
 #endif
@@ -1348,14 +1350,16 @@ void _suspenders_asm_entry(void);
 
 static inline void suspenders_make_context(suspenders_ctx_t *ctx, void *stack_base, size_t stack_size,
                                     void (*func)(void*), void *arg) {
-    stack_size = stack_size - 128; /* Reserve Red Zone */
-    void **stack_high = (void**)((char*)stack_base + stack_size - sizeof(void*));
-    stack_high[0] = (void*)(uintptr_t)suspenders_cr_exit;   /* via uintptr_t: ISO C has no fn->obj ptr cast */
+    /* The assembly entry is jumped to, not called. Both its calls need
+     * an aligned pre-call stack; a synthetic return directly into the C
+     * exit function would enter it with the wrong SysV stack alignment. */
+    uintptr_t top = (uintptr_t)stack_base + stack_size - 128u;
     ctx->rip = (void*)(uintptr_t)_suspenders_asm_entry;
-    ctx->rsp = stack_high;
+    ctx->rsp = (void*)(top & ~(uintptr_t)15u);
     ctx->r12 = (void*)(uintptr_t)func;
     ctx->r13 = (void*)arg;
-    ctx->rbx = ctx->rbp = ctx->r14 = ctx->r15 = 0;
+    ctx->r14 = (void*)(uintptr_t)suspenders_cr_exit;
+    ctx->rbx = ctx->rbp = ctx->r15 = 0;
 }
 
 static inline void suspenders_ctx_switch(suspenders_ctx_t *old, suspenders_ctx_t *new_ctx) {
